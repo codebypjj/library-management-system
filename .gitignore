@@ -39,3 +39,4 @@ desktop.ini
 /tmp/
 
 !database/schema.sql
+!database/02_transactions.sql
