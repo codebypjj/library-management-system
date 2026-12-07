@@ -40,3 +40,4 @@ desktop.ini
 
 !database/schema.sql
 !database/02_transactions.sql
+!database/03_system.sql
