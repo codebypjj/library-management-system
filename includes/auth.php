@@ -25,6 +25,8 @@ if (session_status() === PHP_SESSION_NONE) {
     session_start([
         'cookie_httponly' => true,
         'cookie_samesite' => 'Lax',
+        'cookie_secure' => (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+            || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https'),
         'use_strict_mode' => true,
     ]);
 }
@@ -119,6 +121,9 @@ if (!function_exists('require_login')) {
         // Authenticated pages must not be served from the browser cache
         // (for example with the Back button after logging out).
         header('Cache-Control: no-store');
+        header('X-Content-Type-Options: nosniff');
+        header('X-Frame-Options: SAMEORIGIN');
+        header('Referrer-Policy: same-origin');
 
         $allowedRoles = ['student', 'admin'];
 

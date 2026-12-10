@@ -12,6 +12,8 @@ if (session_status() === PHP_SESSION_NONE) {
     session_start([
         'cookie_httponly' => true,
         'cookie_samesite' => 'Lax',
+        'cookie_secure' => (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+            || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https'),
     ]);
 }
 
@@ -245,13 +247,13 @@ $csrfToken = $_SESSION['csrf_token'];
     <title>Student Registration | Library Management System</title>
     <style>
         :root {
-            --bg: #f3f5f8;
+            --bg: #f4f6fa;
             --card: #ffffff;
             --text: #1f2933;
             --muted: #5f6b7a;
-            --primary: #1d4e89;
-            --primary-dark: #163c6b;
-            --border: #c9d1dc;
+            --primary: #2864a5;
+            --primary-dark: #1f5088;
+            --border: #cfd7e3;
             --error: #b42318;
             --error-bg: #fdecea;
         }
@@ -278,10 +280,14 @@ $csrfToken = $_SESSION['csrf_token'];
             max-width: 440px;
             background: var(--card);
             border: 1px solid var(--border);
-            border-radius: 8px;
+            border-radius: 12px;
             padding: 32px 28px;
+            box-shadow: 0 1px 3px rgba(16, 24, 40, .08);
         }
 
+
+        .auth-brand { display: flex; align-items: center; gap: 10px; margin: 0 0 20px; font-size: 0.95rem; font-weight: 700; color: var(--text); }
+        .auth-mark { display: grid; place-items: center; width: 38px; height: 38px; border-radius: 10px; background: #14263f; color: #fff; }
         .brand {
             margin: 0 0 4px;
             font-size: 0.9rem;
@@ -382,7 +388,7 @@ $csrfToken = $_SESSION['csrf_token'];
 
 <body>
     <main class="card">
-        <p class="brand">Library Management System</p>
+        <div class="auth-brand"><span class="auth-mark"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h4v16H4z"/><path d="M10 4h4v16h-4z"/><path d="M14.5 5.5l3.5-1 3 14.5-3.5 1z"/></svg></span><span>Library Management System</span></div>
         <h1>Student Registration</h1>
 
         <?php if (isset($errors['form'])): ?>

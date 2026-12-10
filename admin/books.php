@@ -15,6 +15,7 @@ declare(strict_types=1);
  */
 
 require_once __DIR__ . '/../includes/auth.php';
+require_once __DIR__ . '/../includes/layout.php';
 
 $admin = require_role('admin');
 $pdo = auth_pdo();
@@ -911,471 +912,14 @@ $lastShown = $firstShown > 0
 
 $formAction = $editBook !== null ? 'update' : 'add';
 
+ui_page_start([
+    'title'    => 'Book Management',
+    'subtitle' => 'Add, update, search, and archive library books.',
+    'role'     => 'admin',
+    'active'   => 'books',
+    'user'     => $admin,
+]);
 ?>
-<!DOCTYPE html>
-<html lang="en">
-
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-
-    <title>Book Management | Library Management System</title>
-
-    <style>
-        :root {
-            --bg: #f3f5f8;
-            --card: #ffffff;
-            --text: #1f2933;
-            --muted: #5f6b7a;
-            --primary: #1d4e89;
-            --border: #c9d1dc;
-            --success: #18794e;
-            --success-bg: #eaf7ef;
-            --danger: #b42318;
-            --danger-bg: #fdecea;
-            --warning: #875400;
-            --warning-bg: #fff4d6;
-        }
-
-        * {
-            box-sizing: border-box;
-        }
-
-        body {
-            margin: 0;
-            background: var(--bg);
-            color: var(--text);
-            font-family: system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif;
-            line-height: 1.5;
-        }
-
-        header {
-            background: var(--card);
-            border-bottom: 1px solid var(--border);
-        }
-
-        .bar {
-            max-width: 1250px;
-            margin: 0 auto;
-            padding: 12px 16px;
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-        }
-
-        .brand {
-            font-weight: 700;
-        }
-
-        .who {
-            display: flex;
-            align-items: center;
-            gap: 12px;
-            font-size: 0.95rem;
-        }
-
-        .logout {
-            padding: 8px 14px;
-            font: inherit;
-            font-weight: 600;
-            color: var(--primary);
-            background: #fff;
-            border: 1px solid var(--primary);
-            border-radius: 6px;
-            cursor: pointer;
-        }
-
-        .logout:hover {
-            background: var(--primary);
-            color: #fff;
-        }
-
-        main {
-            max-width: 1250px;
-            margin: 0 auto;
-            padding: 24px 16px 40px;
-        }
-
-        .back {
-            display: inline-block;
-            margin-bottom: 12px;
-            color: var(--primary);
-        }
-
-        h1 {
-            margin: 0 0 4px;
-            font-size: 1.5rem;
-        }
-
-        h2 {
-            margin: 0 0 14px;
-            font-size: 1.2rem;
-        }
-
-        .sub {
-            margin: 0 0 20px;
-            color: var(--muted);
-        }
-
-        .notice {
-            padding: 12px 14px;
-            margin: 14px 0;
-            border-radius: 6px;
-        }
-
-        .success {
-            color: var(--success);
-            background: var(--success-bg);
-            border: 1px solid var(--success);
-        }
-
-        .error {
-            color: var(--danger);
-            background: var(--danger-bg);
-            border: 1px solid var(--danger);
-        }
-
-        .stats {
-            display: grid;
-            grid-template-columns: repeat(3, minmax(0, 1fr));
-            gap: 14px;
-            margin: 18px 0 24px;
-        }
-
-        .stat {
-            padding: 16px;
-            background: var(--card);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-        }
-
-        .stat-label {
-            display: block;
-            color: var(--muted);
-            font-size: 0.85rem;
-        }
-
-        .stat-value {
-            display: block;
-            margin-top: 4px;
-            font-size: 1.5rem;
-            font-weight: 750;
-        }
-
-        .panel {
-            padding: 18px;
-            margin-bottom: 22px;
-            background: var(--card);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-        }
-
-        .form-grid {
-            display: grid;
-            grid-template-columns: repeat(2, minmax(0, 1fr));
-            gap: 14px;
-        }
-
-        .field {
-            min-width: 0;
-        }
-
-        .field.full {
-            grid-column: 1 / -1;
-        }
-
-        label {
-            display: block;
-            margin-bottom: 5px;
-            font-size: 0.88rem;
-            font-weight: 650;
-        }
-
-        input,
-        select,
-        textarea {
-            width: 100%;
-            padding: 10px 11px;
-            font: inherit;
-            color: var(--text);
-            background: #fff;
-            border: 1px solid var(--border);
-            border-radius: 6px;
-        }
-
-        textarea {
-            min-height: 90px;
-            resize: vertical;
-        }
-
-        input:focus,
-        select:focus,
-        textarea:focus {
-            outline: 2px solid #9bbce0;
-            outline-offset: 1px;
-        }
-
-        .help {
-            display: block;
-            margin-top: 5px;
-            color: var(--muted);
-            font-size: 0.8rem;
-        }
-
-        .form-actions {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 10px;
-            margin-top: 16px;
-        }
-
-        .btn {
-            display: inline-block;
-            padding: 9px 14px;
-            font: inherit;
-            font-weight: 650;
-            color: #fff;
-            background: var(--primary);
-            border: 0;
-            border-radius: 6px;
-            cursor: pointer;
-            text-decoration: none;
-        }
-
-        .btn:hover {
-            opacity: 0.9;
-        }
-
-        .btn-secondary {
-            color: var(--text);
-            background: #e8edf3;
-        }
-
-        .btn-danger {
-            background: var(--danger);
-        }
-
-        .btn-success {
-            background: var(--success);
-        }
-
-        .filters {
-            display: grid;
-            grid-template-columns: 2fr 1fr 1fr auto;
-            gap: 12px;
-            align-items: end;
-            margin-bottom: 14px;
-            padding: 16px;
-            background: var(--card);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-        }
-
-        .filter-actions {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-        }
-
-        .clear {
-            color: var(--primary);
-            white-space: nowrap;
-        }
-
-        .table-wrap {
-            overflow-x: auto;
-            background: var(--card);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-        }
-
-        table {
-            width: 100%;
-            border-collapse: collapse;
-        }
-
-        th,
-        td {
-            padding: 12px;
-            text-align: left;
-            vertical-align: top;
-            font-size: 0.9rem;
-        }
-
-        thead th {
-            color: var(--muted);
-            background: #eaeff5;
-            font-size: 0.8rem;
-            white-space: nowrap;
-        }
-
-        tbody tr+tr td {
-            border-top: 1px solid var(--border);
-        }
-
-        .book-title {
-            font-weight: 700;
-        }
-
-        .detail {
-            display: block;
-            color: var(--muted);
-            font-size: 0.82rem;
-            overflow-wrap: anywhere;
-        }
-
-        .tag {
-            display: inline-block;
-            padding: 3px 9px;
-            border-radius: 999px;
-            font-size: 0.78rem;
-            font-weight: 650;
-            white-space: nowrap;
-        }
-
-        .tag-active {
-            color: var(--success);
-            background: var(--success-bg);
-        }
-
-        .tag-archived {
-            color: var(--warning);
-            background: var(--warning-bg);
-        }
-
-        .actions {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            gap: 7px;
-            min-width: 150px;
-        }
-
-        .actions .btn {
-            padding: 7px 10px;
-            font-size: 0.82rem;
-        }
-
-        .actions form {
-            margin: 0;
-        }
-
-        .empty {
-            padding: 30px 16px;
-            text-align: center;
-            color: var(--muted);
-        }
-
-        .empty strong {
-            display: block;
-            margin-bottom: 4px;
-            color: var(--text);
-        }
-
-        .range {
-            color: var(--muted);
-            font-size: 0.9rem;
-        }
-
-        .pager {
-            display: flex;
-            flex-wrap: wrap;
-            align-items: center;
-            justify-content: space-between;
-            gap: 12px;
-            margin-top: 16px;
-        }
-
-        .pages {
-            display: flex;
-            flex-wrap: wrap;
-            gap: 6px;
-        }
-
-        .pages a,
-        .pages span {
-            min-width: 36px;
-            padding: 6px 10px;
-            text-align: center;
-            font-size: 0.9rem;
-            border: 1px solid var(--border);
-            border-radius: 6px;
-            background: var(--card);
-            color: var(--primary);
-            text-decoration: none;
-        }
-
-        .pages .current {
-            color: #fff;
-            background: var(--primary);
-            border-color: var(--primary);
-            font-weight: 650;
-        }
-
-        .pages .disabled {
-            color: var(--muted);
-            background: transparent;
-        }
-
-        @media (max-width: 850px) {
-            .filters {
-                grid-template-columns: repeat(2, minmax(0, 1fr));
-            }
-
-            .filters .search,
-            .filter-actions {
-                grid-column: 1 / -1;
-            }
-        }
-
-        @media (max-width: 600px) {
-            .stats {
-                grid-template-columns: 1fr;
-            }
-
-            .form-grid,
-            .filters {
-                grid-template-columns: 1fr;
-            }
-
-            .field.full,
-            .filters .search,
-            .filter-actions {
-                grid-column: auto;
-            }
-        }
-    </style>
-</head>
-
-<body>
-    <header>
-        <div class="bar">
-            <span class="brand">Library Management System</span>
-
-            <div class="who">
-                <span><?= book_e($admin['full_name'] ?? 'Administrator') ?> (Admin)</span>
-
-                <form method="post" action="../logout.php">
-                    <input
-                        type="hidden"
-                        name="csrf_token"
-                        value="<?= book_e($csrfToken) ?>">
-                    <button type="submit" class="logout">Log out</button>
-                </form>
-            </div>
-        </div>
-    </header>
-
-    <main>
-        <a class="back" href="dashboard.php">&larr; Back to Dashboard</a>
-
-        <h1>Book Management</h1>
-        <p class="sub">
-            Add, update, search, and archive library books.
-        </p>
 
         <?php if (is_string($flashSuccess) && $flashSuccess !== ''): ?>
             <div class="notice success" role="status">
@@ -1730,14 +1274,10 @@ $formAction = $editBook !== null ? 'update' : 'add';
                                     </td>
 
                                     <td>
-                                        <strong>
-                                            <?= book_e($available) ?>
-                                            / <?= book_e($total) ?> available
-                                        </strong>
-
-                                        <span class="detail">
-                                            <?= book_e($unavailable) ?> unavailable
-                                        </span>
+                                        <?= ui_stock($available, $total) ?>
+                                        <?php if ($unavailable > 0): ?>
+                                            <span class="detail"><?= book_e($unavailable) ?> on loan or held</span>
+                                        <?php endif; ?>
                                     </td>
 
                                     <td>
@@ -1758,7 +1298,7 @@ $formAction = $editBook !== null ? 'update' : 'add';
                                                 <form
                                                     method="post"
                                                     action="<?= book_e(book_url($filters, $page)) ?>"
-                                                    onsubmit="return confirm('Archive this book? It cannot be archived while it has active borrowings, open requests, or active reservations.');">
+                                                    data-confirm="Archive this book? It cannot be archived while it has active borrowings, open requests, or active reservations." data-confirm-title="Archive book" data-confirm-button="Archive" data-confirm-tone="danger">
                                                     <input
                                                         type="hidden"
                                                         name="csrf_token"
@@ -1799,7 +1339,7 @@ $formAction = $editBook !== null ? 'update' : 'add';
                                                 <form
                                                     method="post"
                                                     action="<?= book_e(book_url($filters, $page)) ?>"
-                                                    onsubmit="return confirm('Restore this book to the active catalog?');">
+                                                    data-confirm="Restore this book to the active catalog?" data-confirm-title="Restore book" data-confirm-button="Restore" data-confirm-tone="primary">
                                                     <input
                                                         type="hidden"
                                                         name="csrf_token"
@@ -1889,7 +1429,5 @@ $formAction = $editBook !== null ? 'update' : 'add';
                 <?php endif; ?>
             <?php endif; ?>
         </section>
-    </main>
-</body>
 
-</html>
+<?php ui_page_end(); ?>

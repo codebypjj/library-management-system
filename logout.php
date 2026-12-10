@@ -9,6 +9,8 @@ declare(strict_types=1);
 $sessionOptions = [
     'cookie_httponly' => true,
     'cookie_samesite' => 'Lax',
+    'cookie_secure' => (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
+            || (($_SERVER['HTTP_X_FORWARDED_PROTO'] ?? '') === 'https'),
     'use_strict_mode' => true,
 ];
 
