@@ -3,552 +3,491 @@
 declare(strict_types=1);
 
 /**
- * Admin book management: searchable, filterable, paginated list with
- * add, edit and archive. There is deliberately no delete.
+ * Admin book management.
  *
- * Writes use POST with the session CSRF token (auth_csrf_token(), compared
- * with hash_equals() as in logout.php and categories.php) and
- * Post/Redirect/Get on success.
+ * Features:
+ * - Add books
+ * - Edit book details and total inventory
+ * - Archive and restore books
+ * - Search, filter, and paginate
+ *
+ * There is deliberately no delete operation.
  */
 
 require_once __DIR__ . '/../includes/auth.php';
 
-// Only active users whose role (read from the database) is 'admin'.
-$user = require_role('admin');
+$admin = require_role('admin');
+$pdo = auth_pdo();
 
-const BOOKS_PER_PAGE   = 10;
-const SEARCH_MAX_CHARS = 100;
+const BOOKS_PER_PAGE = 10;
+const BOOK_SEARCH_MAX = 100;
+const BOOK_TITLE_MAX = 200;
+const BOOK_AUTHOR_MAX = 150;
+const BOOK_ISBN_MAX = 20;
+const BOOK_PUBLISHER_MAX = 150;
+const BOOK_SHELF_MAX = 100;
+const BOOK_DESCRIPTION_MAX = 10000;
+const BOOK_MAX_COPIES = 100000;
 
-// Allowed status filter values (books.status ENUM); anything else is ignored.
-const STATUS_OPTIONS = ['active' => 'Active', 'archived' => 'Archived'];
+const BOOK_STATUS_LABELS = [
+    'active' => 'Active',
+    'archived' => 'Archived',
+];
 
-// Special category filter value for books whose category_id is NULL.
-const CATEGORY_NONE = 'none';
-
-// Field limits (books table column sizes, plus application limits).
-const TITLE_MAX       = 200;
-const AUTHOR_MAX      = 150;
-const PUBLISHER_MAX   = 150;
-const SHELF_MAX       = 100;
-const ISBN_MAX        = 20;
-const DESCRIPTION_MAX = 2000;
-const COPIES_MAX      = 10000;
-const YEAR_MIN        = 1901;  // MySQL YEAR type range is 1901-2155
-const YEAR_MAX_DB     = 2155;
-
-const MSG_NOT_FOUND = 'That book could not be found.';
-const MSG_SAVE_FAIL = 'We could not save the book. Please try again later.';
-const MSG_ISBN_DUP  = 'A book with this ISBN already exists.';
-const MSG_CSRF      = 'Your form session is invalid or has expired. Please try again.';
-
-/* ------------------------------------------------------------------
- * Helpers
- * ------------------------------------------------------------------ */
-
-function e(string $value): string
+function book_e(mixed $value): string
 {
-    return htmlspecialchars($value, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+    return htmlspecialchars(
+        (string) ($value ?? ''),
+        ENT_QUOTES | ENT_SUBSTITUTE,
+        'UTF-8'
+    );
 }
 
-/** A request parameter as a string ('' if missing or not a plain string). */
-function request_string(array $source, string $key): string
+function book_request_string(array $source, string $key): string
 {
-    return (isset($source[$key]) && is_string($source[$key])) ? $source[$key] : '';
+    return isset($source[$key]) && is_string($source[$key])
+        ? $source[$key]
+        : '';
 }
 
-function post_string(string $key): string
+function book_parse_id(mixed $value): ?int
 {
-    return request_string($_POST, $key);
-}
-
-/** A positive books.id (INT UNSIGNED) from text, or null. */
-function parse_id(string $raw): ?int
-{
-    if ($raw === '' || !ctype_digit($raw) || strlen($raw) > 10) {
+    if (
+        (!is_string($value) && !is_int($value))
+        || (string) $value === ''
+        || !ctype_digit((string) $value)
+        || strlen((string) $value) > 10
+    ) {
         return null;
     }
-    $id = (int) $raw;
 
-    return ($id >= 1 && $id <= 4294967295) ? $id : null;
+    $id = (int) $value;
+
+    return $id >= 1 && $id <= 4294967295 ? $id : null;
 }
 
-/** URL of this page for the given filters, page number and optional edit id. */
-function books_url(array $filters, int $page = 1, ?int $editId = null): string
+function book_parse_integer(mixed $value): ?int
 {
-    $params = array_filter($filters, static fn(string $v): bool => $v !== '');
+    if (!is_string($value) && !is_int($value)) {
+        return null;
+    }
+
+    $value = (string) $value;
+
+    if ($value === '' || !ctype_digit($value) || strlen($value) > 10) {
+        return null;
+    }
+
+    return (int) $value;
+}
+
+function book_url(array $filters, int $page = 1, ?int $editId = null): string
+{
+    $params = [];
+
+    foreach ($filters as $key => $value) {
+        if ($value !== '') {
+            $params[$key] = $value;
+        }
+    }
+
     if ($page > 1) {
         $params['page'] = $page;
     }
+
     if ($editId !== null) {
         $params['edit'] = $editId;
     }
+
     $query = http_build_query($params);
 
     return 'books.php' . ($query !== '' ? '?' . $query : '');
 }
 
-/** Hidden inputs that carry the current search / filters / page through a POST. */
-function context_fields(array $filters, int $page): string
+function book_set_flash(string $type, string $message): void
 {
-    $html = '';
-    foreach ($filters as $name => $value) {
-        if ($value !== '') {
-            $html .= '<input type="hidden" name="' . e((string) $name) . '" value="' . e($value) . '">';
-        }
-    }
-    if ($page > 1) {
-        $html .= '<input type="hidden" name="page" value="' . e((string) $page) . '">';
-    }
-
-    return $html;
+    $_SESSION[$type === 'success' ? 'flash_success' : 'flash_error'] = $message;
 }
 
-function format_date(?string $value): string
+function book_validate_form(array $source): array
 {
-    if ($value === null || $value === '') {
-        return '—';
-    }
-    try {
-        return (new DateTimeImmutable($value))->format('M j, Y');
-    } catch (Throwable $ex) {
-        return '—';
-    }
-}
+    $data = [
+        'isbn' => trim(book_request_string($source, 'isbn')),
+        'title' => trim(book_request_string($source, 'title')),
+        'author' => trim(book_request_string($source, 'author')),
+        'publisher' => trim(book_request_string($source, 'publisher')),
+        'publication_year' => trim(book_request_string($source, 'publication_year')),
+        'category_id' => trim(book_request_string($source, 'category_id')),
+        'description' => trim(book_request_string($source, 'description')),
+        'shelf_location' => trim(book_request_string($source, 'shelf_location')),
+        'total_copies' => book_parse_integer($source['total_copies'] ?? null),
+    ];
 
-/** Escaped value, or an em dash when the value is NULL or empty. */
-function cell(mixed $value): string
-{
-    return ($value === null || $value === '') ? '—' : e((string) $value);
-}
-
-/** "1 copy" / "3 copies". */
-function count_label(int $count, string $singular, string $plural): string
-{
-    return $count . ' ' . ($count === 1 ? $singular : $plural);
-}
-
-/* ------------------------------------------------------------------
- * Validation
- * ------------------------------------------------------------------ */
-
-/**
- * Single-line text: trim, collapse whitespace, length limit, no control
- * characters. Returns the cleaned value ('' when empty or invalid).
- */
-function clean_text_field(string $raw, string $key, string $label, int $max, bool $required, array &$errors): string
-{
-    if (!mb_check_encoding($raw, 'UTF-8')) {
-        $errors[$key] = $label . ' contains invalid characters.';
-
-        return '';
-    }
-
-    $collapsed = preg_replace('/\s+/u', ' ', trim($raw));
-    $value     = is_string($collapsed) ? $collapsed : '';
-
-    if ($value === '') {
-        if ($required) {
-            $errors[$key] = $label . ' is required.';
-        }
-    } elseif (mb_strlen($value) > $max) {
-        $errors[$key] = $label . ' must not exceed ' . $max . ' characters.';
-    } elseif (preg_match('/\p{C}/u', $value)) {
-        $errors[$key] = $label . ' contains invalid characters.';
-    }
-
-    return $value;
-}
-
-/** ISBN-10 or ISBN-13 without hyphens/spaces (uppercase), or null if invalid. */
-function normalize_isbn(string $raw): ?string
-{
-    $compact = strtoupper(str_replace([' ', '-'], '', trim($raw)));
-
-    if (preg_match('/^\d{13}$/', $compact) === 1 || preg_match('/^\d{9}[\dX]$/', $compact) === 1) {
-        return $compact;
-    }
-
-    return null;
-}
-
-/**
- * Validate the book form fields from $source.
- *
- * $existingIsbn is the stored ISBN when editing: an ISBN that is submitted
- * exactly as stored is kept even if it predates the format rule.
- *
- * @param array<int, string> $categories id => name
- * @return array{values: array<string, string>, data: array<string, mixed>, errors: array<string, string>}
- */
-function validate_book_input(array $source, array $categories, ?string $existingIsbn): array
-{
     $errors = [];
 
-    $title     = clean_text_field(request_string($source, 'title'), 'title', 'Title', TITLE_MAX, true, $errors);
-    $author    = clean_text_field(request_string($source, 'author'), 'author', 'Author', AUTHOR_MAX, true, $errors);
-    $publisher = clean_text_field(request_string($source, 'publisher'), 'publisher', 'Publisher', PUBLISHER_MAX, false, $errors);
-    $shelf     = clean_text_field(request_string($source, 'shelf_location'), 'shelf_location', 'Shelf location', SHELF_MAX, false, $errors);
-
-    // --- ISBN (optional). Stored without hyphens/spaces so that the UNIQUE
-    //     index treats "978-0-..." and "9780..." as the same ISBN.
-    $rawIsbn     = trim(request_string($source, 'isbn'));
-    $isbn        = null;
-    $isbnDisplay = $rawIsbn;
-    if ($rawIsbn !== '') {
-        if ($existingIsbn !== null && $rawIsbn === $existingIsbn) {
-            $isbn = $existingIsbn;
-        } else {
-            $normalized = normalize_isbn($rawIsbn);
-            if ($normalized === null) {
-                $errors['isbn'] = 'ISBN must be a valid ISBN-10 or ISBN-13 (hyphens and spaces are allowed).';
-            } else {
-                $isbn        = $normalized;
-                $isbnDisplay = $normalized;
-            }
-        }
+    if ($data['title'] === '') {
+        $errors[] = 'Book title is required.';
+    } elseif (mb_strlen($data['title']) > BOOK_TITLE_MAX) {
+        $errors[] = 'Book title must not exceed ' . BOOK_TITLE_MAX . ' characters.';
     }
 
-    // --- Publication year (optional; the YEAR column only holds 1901-2155)
-    $rawYear = trim(request_string($source, 'publication_year'));
-    $year    = null;
-    $maxYear = min(YEAR_MAX_DB, (int) date('Y') + 1);
-    if ($rawYear !== '') {
+    if ($data['author'] === '') {
+        $errors[] = 'Author is required.';
+    } elseif (mb_strlen($data['author']) > BOOK_AUTHOR_MAX) {
+        $errors[] = 'Author must not exceed ' . BOOK_AUTHOR_MAX . ' characters.';
+    }
+
+    if ($data['isbn'] !== '' && mb_strlen($data['isbn']) > BOOK_ISBN_MAX) {
+        $errors[] = 'ISBN must not exceed ' . BOOK_ISBN_MAX . ' characters.';
+    }
+
+    if ($data['publisher'] !== '' && mb_strlen($data['publisher']) > BOOK_PUBLISHER_MAX) {
+        $errors[] = 'Publisher must not exceed ' . BOOK_PUBLISHER_MAX . ' characters.';
+    }
+
+    if ($data['shelf_location'] !== '' && mb_strlen($data['shelf_location']) > BOOK_SHELF_MAX) {
+        $errors[] = 'Shelf location must not exceed ' . BOOK_SHELF_MAX . ' characters.';
+    }
+
+    if (mb_strlen($data['description']) > BOOK_DESCRIPTION_MAX) {
+        $errors[] = 'Description must not exceed ' . BOOK_DESCRIPTION_MAX . ' characters.';
+    }
+
+    if ($data['total_copies'] === null) {
+        $errors[] = 'Enter a valid total number of copies.';
+    } elseif (
+        $data['total_copies'] < 1
+        || $data['total_copies'] > BOOK_MAX_COPIES
+    ) {
+        $errors[] = 'Total copies must be between 1 and ' . BOOK_MAX_COPIES . '.';
+    }
+
+    if ($data['publication_year'] !== '') {
+        $year = book_parse_integer($data['publication_year']);
+
         if (
-            !ctype_digit($rawYear) || strlen($rawYear) !== 4
-            || (int) $rawYear < YEAR_MIN || (int) $rawYear > $maxYear
+            $year === null
+            || $year < 1901
+            || $year > 2155
         ) {
-            $errors['publication_year'] = 'Publication year must be a four-digit year from ' . YEAR_MIN . ' to ' . $maxYear . '.';
+            $errors[] = 'Enter a valid publication year.';
         } else {
-            $year = (int) $rawYear;
+            $data['publication_year'] = $year;
         }
+    } else {
+        $data['publication_year'] = null;
     }
 
-    // --- Category (optional; must be an existing category)
-    $rawCategory = trim(request_string($source, 'category_id'));
-    $categoryId  = null;
-    if ($rawCategory !== '') {
-        if (ctype_digit($rawCategory) && strlen($rawCategory) <= 10 && array_key_exists((int) $rawCategory, $categories)) {
-            $categoryId = (int) $rawCategory;
+    if ($data['category_id'] === '') {
+        $data['category_id'] = null;
+    } else {
+        $categoryId = book_parse_id($data['category_id']);
+
+        if ($categoryId === null) {
+            $errors[] = 'Select a valid category.';
         } else {
-            $errors['category_id'] = 'Please choose a category from the list.';
+            $data['category_id'] = $categoryId;
         }
     }
 
-    // --- Description (optional; newlines and tabs allowed)
-    $rawDescription = request_string($source, 'description');
-    $description    = '';
-    if (!mb_check_encoding($rawDescription, 'UTF-8')) {
-        $errors['description'] = 'Description contains invalid characters.';
-    } else {
-        $description = trim(str_replace(["\r\n", "\r"], "\n", $rawDescription));
-        if (mb_strlen($description) > DESCRIPTION_MAX) {
-            $errors['description'] = 'Description must not exceed ' . DESCRIPTION_MAX . ' characters.';
-        } elseif (preg_match('/[^\P{C}\n\t]/u', $description)) {
-            $errors['description'] = 'Description contains invalid characters.';
-        }
-    }
+    $data['isbn'] = $data['isbn'] === '' ? null : $data['isbn'];
+    $data['publisher'] = $data['publisher'] === '' ? null : $data['publisher'];
+    $data['shelf_location'] = $data['shelf_location'] === '' ? null : $data['shelf_location'];
+    $data['description'] = $data['description'] === '' ? null : $data['description'];
 
-    // --- Total copies (required, whole number 0..COPIES_MAX)
-    $rawTotal = trim(request_string($source, 'total_copies'));
-    $total    = null;
-    if ($rawTotal === '') {
-        $errors['total_copies'] = 'Total copies is required.';
-    } elseif (!ctype_digit($rawTotal) || strlen($rawTotal) > 5 || (int) $rawTotal > COPIES_MAX) {
-        $errors['total_copies'] = 'Total copies must be a whole number from 0 to ' . COPIES_MAX . '.';
-    } else {
-        $total = (int) $rawTotal;
-    }
-
-    return [
-        'values' => [
-            'title'            => $title,
-            'author'           => $author,
-            'isbn'             => $isbnDisplay,
-            'publisher'        => $publisher,
-            'publication_year' => $rawYear,
-            'category_id'      => $rawCategory,
-            'description'      => $description,
-            'shelf_location'   => $shelf,
-            'total_copies'     => $rawTotal,
-        ],
-        'data' => [
-            'title'            => $title,
-            'author'           => $author,
-            'isbn'             => $isbn,
-            'publisher'        => $publisher === '' ? null : $publisher,
-            'publication_year' => $year,
-            'category_id'      => $categoryId,
-            'description'      => $description === '' ? null : $description,
-            'shelf_location'   => $shelf === '' ? null : $shelf,
-            'total_copies'     => $total,
-        ],
-        'errors' => $errors,
-    ];
+    return [$data, $errors];
 }
 
-/* ------------------------------------------------------------------
- * Database operations (all prepared statements)
- * ------------------------------------------------------------------ */
-
-function find_book(PDO $pdo, int $id): ?array
+function book_category_exists(PDO $pdo, ?int $categoryId): bool
 {
+    if ($categoryId === null) {
+        return true;
+    }
+
     $stmt = $pdo->prepare(
-        'SELECT id, title, author, isbn, publisher, publication_year, category_id,
-                description, shelf_location, total_copies, available_copies, status
-           FROM books
-          WHERE id = :id'
+        'SELECT id FROM categories WHERE id = :id LIMIT 1'
     );
-    $stmt->bindValue(':id', $id, PDO::PARAM_INT);
-    $stmt->execute();
-    $row = $stmt->fetch(PDO::FETCH_ASSOC);
 
-    return $row === false ? null : $row;
-}
-
-/** Is the ISBN used by another book? (Same collation as the UNIQUE index.) */
-function isbn_taken(PDO $pdo, string $isbn, ?int $excludeId): bool
-{
-    $sql = 'SELECT id FROM books WHERE isbn = :isbn';
-    if ($excludeId !== null) {
-        $sql .= ' AND id <> :id';
-    }
-    $stmt = $pdo->prepare($sql . ' LIMIT 1');
-    $stmt->bindValue(':isbn', $isbn, PDO::PARAM_STR);
-    if ($excludeId !== null) {
-        $stmt->bindValue(':id', $excludeId, PDO::PARAM_INT);
-    }
-    $stmt->execute();
+    $stmt->execute([':id' => $categoryId]);
 
     return $stmt->fetchColumn() !== false;
 }
 
-/** COUNT(*) for a query that takes only :book_id. */
-function count_for_book(PDO $pdo, string $sql, int $bookId): int
-{
-    $stmt = $pdo->prepare($sql);
-    $stmt->bindValue(':book_id', $bookId, PDO::PARAM_INT);
-    $stmt->execute();
-
-    return (int) $stmt->fetchColumn();
-}
-
-function bind_nullable(PDOStatement $stmt, string $name, mixed $value, int $type): void
-{
-    $stmt->bindValue($name, $value, $value === null ? PDO::PARAM_NULL : $type);
-}
-
-/** New books are always 'active' with available_copies = total_copies. */
-function insert_book(PDO $pdo, array $d): void
-{
-    $stmt = $pdo->prepare(
-        "INSERT INTO books
-            (title, author, isbn, publisher, publication_year, category_id,
-             description, shelf_location, total_copies, available_copies, status)
-         VALUES
-            (:title, :author, :isbn, :publisher, :publication_year, :category_id,
-             :description, :shelf_location, :total_copies, :available_copies, 'active')"
-    );
-    $stmt->bindValue(':title', $d['title'], PDO::PARAM_STR);
-    $stmt->bindValue(':author', $d['author'], PDO::PARAM_STR);
-    bind_nullable($stmt, ':isbn', $d['isbn'], PDO::PARAM_STR);
-    bind_nullable($stmt, ':publisher', $d['publisher'], PDO::PARAM_STR);
-    bind_nullable($stmt, ':publication_year', $d['publication_year'], PDO::PARAM_INT);
-    bind_nullable($stmt, ':category_id', $d['category_id'], PDO::PARAM_INT);
-    bind_nullable($stmt, ':description', $d['description'], PDO::PARAM_STR);
-    bind_nullable($stmt, ':shelf_location', $d['shelf_location'], PDO::PARAM_STR);
-    $stmt->bindValue(':total_copies', $d['total_copies'], PDO::PARAM_INT);
-    $stmt->bindValue(':available_copies', $d['total_copies'], PDO::PARAM_INT);
-    $stmt->execute();
-}
-
-/**
- * Update a book's details inside a transaction (row locked with FOR UPDATE).
- *
- * available_copies is never written unless total_copies changes. When it
- * does, available_copies moves by the same amount, so the number of copies
- * out on loan (total - available) stays exactly what it was. The change is
- * refused if it would drop the total below the copies on loan.
- *
- * @return array{ok: bool, notfound: bool, errors: array<string, string>, message: string}
- */
-function update_book(PDO $pdo, int $id, array $d): array
-{
-    $fail = static fn(array $errors, bool $notFound = false): array
-    => ['ok' => false, 'notfound' => $notFound, 'errors' => $errors, 'message' => ''];
-
-    $pdo->beginTransaction();
-
-    $lock = $pdo->prepare('SELECT total_copies, available_copies FROM books WHERE id = :id FOR UPDATE');
-    $lock->bindValue(':id', $id, PDO::PARAM_INT);
-    $lock->execute();
-    $current = $lock->fetch(PDO::FETCH_ASSOC);
-
-    if ($current === false) {
-        $pdo->rollBack();
-
-        return $fail([], true);
+function book_save(
+    PDO $pdo,
+    array $data,
+    int $adminId,
+    ?int $bookId
+): array {
+    if (!book_category_exists($pdo, $data['category_id'])) {
+        return [
+            'success' => false,
+            'message' => 'The selected category no longer exists.'
+        ];
     }
 
-    $oldTotal     = (int) $current['total_copies'];
-    $oldAvailable = (int) $current['available_copies'];
-    $newTotal     = (int) $d['total_copies'];
-    $onLoan       = max(0, $oldTotal - $oldAvailable);
-    $totalChanged = ($newTotal !== $oldTotal);
-    $newAvailable = $oldAvailable + ($newTotal - $oldTotal);
+    try {
+        $pdo->beginTransaction();
 
-    if ($totalChanged) {
-        $borrowed = count_for_book(
-            $pdo,
-            "SELECT COUNT(*) FROM borrowings WHERE book_id = :book_id AND status = 'borrowed'",
-            $id
+        if ($bookId === null) {
+            // A new book starts with every copy available.
+            $stmt = $pdo->prepare(
+                "INSERT INTO books (
+                    isbn,
+                    title,
+                    author,
+                    publisher,
+                    publication_year,
+                    category_id,
+                    description,
+                    shelf_location,
+                    total_copies,
+                    available_copies,
+                    status
+                ) VALUES (
+                    :isbn,
+                    :title,
+                    :author,
+                    :publisher,
+                    :publication_year,
+                    :category_id,
+                    :description,
+                    :shelf_location,
+                    :total_copies,
+                    :available_copies,
+                    'active'
+                )"
+            );
+
+            $stmt->execute([
+                ':isbn' => $data['isbn'],
+                ':title' => $data['title'],
+                ':author' => $data['author'],
+                ':publisher' => $data['publisher'],
+                ':publication_year' => $data['publication_year'],
+                ':category_id' => $data['category_id'],
+                ':description' => $data['description'],
+                ':shelf_location' => $data['shelf_location'],
+                ':total_copies' => $data['total_copies'],
+                ':available_copies' => $data['total_copies'],
+            ]);
+
+            $pdo->commit();
+
+            return [
+                'success' => true,
+                'message' => 'Book added successfully.'
+            ];
+        }
+
+        // Lock the book before calculating inventory changes.
+        $lockStmt = $pdo->prepare(
+            "SELECT id, total_copies, available_copies, status
+               FROM books
+              WHERE id = :id
+              FOR UPDATE"
         );
-        $minTotal = max($onLoan, $borrowed);
 
-        if ($newTotal < $minTotal) {
+        $lockStmt->execute([':id' => $bookId]);
+
+        $existing = $lockStmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$existing) {
             $pdo->rollBack();
 
-            return $fail(['total_copies' =>
-            'Total copies cannot be lower than the ' . count_label($minTotal, 'copy', 'copies') . ' currently on loan.']);
+            return [
+                'success' => false,
+                'message' => 'The book could not be found.'
+            ];
         }
-        if ($newAvailable < 0 || $newAvailable > $newTotal) {
+
+        $oldTotal = (int) $existing['total_copies'];
+        $oldAvailable = (int) $existing['available_copies'];
+
+        // Preserve all unavailable copies.
+        // This includes currently borrowed copies and any damaged copies
+        // that have not yet been removed from the total inventory.
+        $unavailableCopies = $oldTotal - $oldAvailable;
+
+        if ($data['total_copies'] < $unavailableCopies) {
             $pdo->rollBack();
 
-            return $fail(['total_copies' => 'Total copies conflicts with the current inventory. Please check the book\'s copy counts.']);
+            return [
+                'success' => false,
+                'message' => 'Total copies cannot be lower than the number of unavailable copies (' . $unavailableCopies . ').'
+            ];
         }
+
+        $newAvailable = $data['total_copies'] - $unavailableCopies;
+
+        $stmt = $pdo->prepare(
+            "UPDATE books
+                SET isbn = :isbn,
+                    title = :title,
+                    author = :author,
+                    publisher = :publisher,
+                    publication_year = :publication_year,
+                    category_id = :category_id,
+                    description = :description,
+                    shelf_location = :shelf_location,
+                    total_copies = :total_copies,
+                    available_copies = :available_copies
+              WHERE id = :id"
+        );
+
+        $stmt->execute([
+            ':isbn' => $data['isbn'],
+            ':title' => $data['title'],
+            ':author' => $data['author'],
+            ':publisher' => $data['publisher'],
+            ':publication_year' => $data['publication_year'],
+            ':category_id' => $data['category_id'],
+            ':description' => $data['description'],
+            ':shelf_location' => $data['shelf_location'],
+            ':total_copies' => $data['total_copies'],
+            ':available_copies' => $newAvailable,
+            ':id' => $bookId,
+        ]);
+
+        $pdo->commit();
+
+        return [
+            'success' => true,
+            'message' => 'Book details updated successfully.'
+        ];
+    } catch (Throwable $ex) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+
+        throw $ex;
     }
-
-    if ($d['isbn'] !== null && isbn_taken($pdo, (string) $d['isbn'], $id)) {
-        $pdo->rollBack();
-
-        return $fail(['isbn' => MSG_ISBN_DUP]);
-    }
-
-    $sql = 'UPDATE books SET title = :title, author = :author, isbn = :isbn, publisher = :publisher,
-                   publication_year = :publication_year, category_id = :category_id,
-                   description = :description, shelf_location = :shelf_location,
-                   total_copies = :total_copies';
-    if ($totalChanged) {
-        $sql .= ', available_copies = :available_copies';
-    }
-    $stmt = $pdo->prepare($sql . ' WHERE id = :id');
-
-    $stmt->bindValue(':title', $d['title'], PDO::PARAM_STR);
-    $stmt->bindValue(':author', $d['author'], PDO::PARAM_STR);
-    bind_nullable($stmt, ':isbn', $d['isbn'], PDO::PARAM_STR);
-    bind_nullable($stmt, ':publisher', $d['publisher'], PDO::PARAM_STR);
-    bind_nullable($stmt, ':publication_year', $d['publication_year'], PDO::PARAM_INT);
-    bind_nullable($stmt, ':category_id', $d['category_id'], PDO::PARAM_INT);
-    bind_nullable($stmt, ':description', $d['description'], PDO::PARAM_STR);
-    bind_nullable($stmt, ':shelf_location', $d['shelf_location'], PDO::PARAM_STR);
-    $stmt->bindValue(':total_copies', $newTotal, PDO::PARAM_INT);
-    if ($totalChanged) {
-        $stmt->bindValue(':available_copies', $newAvailable, PDO::PARAM_INT);
-    }
-    $stmt->bindValue(':id', $id, PDO::PARAM_INT);
-    $stmt->execute();
-
-    $pdo->commit();
-
-    $message = 'Book updated.';
-    if ($totalChanged) {
-        $message .= " Total copies changed from $oldTotal to $newTotal; available copies adjusted from $oldAvailable to $newAvailable.";
-    }
-
-    return ['ok' => true, 'notfound' => false, 'errors' => [], 'message' => $message];
 }
 
-/**
- * Archive an active book (status -> 'archived'). Never deletes anything and
- * never reactivates: only an 'active' book can be archived.
- *
- * Refused while the book has copies on loan, pending borrow requests or
- * active reservations, so existing transaction records are not stranded.
- *
- * @return array{ok: bool, message: string}
- */
-function archive_book(PDO $pdo, int $id): array
-{
-    $pdo->beginTransaction();
-
-    $lock = $pdo->prepare('SELECT status FROM books WHERE id = :id FOR UPDATE');
-    $lock->bindValue(':id', $id, PDO::PARAM_INT);
-    $lock->execute();
-    $status = $lock->fetchColumn();
-
-    if ($status === false) {
-        $pdo->rollBack();
-
-        return ['ok' => false, 'message' => MSG_NOT_FOUND];
-    }
-    if ($status !== 'active') {
-        $pdo->rollBack();
-
-        return ['ok' => false, 'message' => 'This book is already archived.'];
+function book_change_status(
+    PDO $pdo,
+    int $bookId,
+    string $newStatus
+): array {
+    if (!in_array($newStatus, ['active', 'archived'], true)) {
+        return [
+            'success' => false,
+            'message' => 'Invalid book status.'
+        ];
     }
 
-    $onLoan = count_for_book(
-        $pdo,
-        "SELECT COUNT(*) FROM borrowings WHERE book_id = :book_id AND status = 'borrowed'",
-        $id
-    );
-    $pendingRequests = count_for_book(
-        $pdo,
-        "SELECT COUNT(*) FROM borrow_requests WHERE book_id = :book_id AND status = 'pending'",
-        $id
-    );
-    $activeReservations = count_for_book(
-        $pdo,
-        "SELECT COUNT(*) FROM reservations WHERE book_id = :book_id AND status IN ('pending', 'ready')",
-        $id
-    );
+    try {
+        $pdo->beginTransaction();
 
-    $blockers = [];
-    if ($onLoan > 0) {
-        $blockers[] = count_label($onLoan, 'copy is', 'copies are') . ' currently on loan';
+        $lockStmt = $pdo->prepare(
+            "SELECT id, status
+               FROM books
+              WHERE id = :id
+              FOR UPDATE"
+        );
+
+        $lockStmt->execute([':id' => $bookId]);
+
+        $book = $lockStmt->fetch(PDO::FETCH_ASSOC);
+
+        if (!$book) {
+            $pdo->rollBack();
+
+            return [
+                'success' => false,
+                'message' => 'The book could not be found.'
+            ];
+        }
+
+        if ($book['status'] === $newStatus) {
+            $pdo->commit();
+
+            return [
+                'success' => true,
+                'message' => $newStatus === 'archived'
+                    ? 'This book is already archived.'
+                    : 'This book is already active.'
+            ];
+        }
+
+        if ($newStatus === 'archived') {
+            // Active borrowings prevent archiving.
+            $borrowingsStmt = $pdo->prepare(
+                "SELECT COUNT(*)
+                   FROM borrowings
+                  WHERE book_id = :book_id
+                    AND status = 'borrowed'"
+            );
+
+            $borrowingsStmt->execute([':book_id' => $bookId]);
+
+            $activeBorrowings = (int) $borrowingsStmt->fetchColumn();
+
+            // Pending and approved-but-not-issued requests prevent archiving.
+            $requestsStmt = $pdo->prepare(
+                "SELECT COUNT(*)
+                   FROM borrow_requests br
+                   LEFT JOIN borrowings bw
+                     ON bw.request_id = br.id
+                  WHERE br.book_id = :book_id
+                    AND br.status IN ('pending', 'approved')
+                    AND bw.id IS NULL"
+            );
+
+            $requestsStmt->execute([':book_id' => $bookId]);
+
+            $openRequests = (int) $requestsStmt->fetchColumn();
+
+            // Pending and ready reservations also prevent archiving.
+            $reservationsStmt = $pdo->prepare(
+                "SELECT COUNT(*)
+                   FROM reservations
+                  WHERE book_id = :book_id
+                    AND status IN ('pending', 'ready')"
+            );
+
+            $reservationsStmt->execute([':book_id' => $bookId]);
+
+            $activeReservations = (int) $reservationsStmt->fetchColumn();
+
+            if (
+                $activeBorrowings > 0
+                || $openRequests > 0
+                || $activeReservations > 0
+            ) {
+                $pdo->rollBack();
+
+                return [
+                    'success' => false,
+                    'message' => 'This book cannot be archived while it has active borrowings, open requests, or active reservations.'
+                ];
+            }
+        }
+
+        $updateStmt = $pdo->prepare(
+            'UPDATE books SET status = :status WHERE id = :id'
+        );
+
+        $updateStmt->execute([
+            ':status' => $newStatus,
+            ':id' => $bookId
+        ]);
+
+        $pdo->commit();
+
+        return [
+            'success' => true,
+            'message' => $newStatus === 'archived'
+                ? 'Book archived successfully.'
+                : 'Book restored successfully.'
+        ];
+    } catch (Throwable $ex) {
+        if ($pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
+
+        throw $ex;
     }
-    if ($pendingRequests > 0) {
-        $blockers[] = count_label($pendingRequests, 'pending borrow request', 'pending borrow requests');
-    }
-    if ($activeReservations > 0) {
-        $blockers[] = count_label($activeReservations, 'active reservation', 'active reservations');
-    }
-
-    if ($blockers) {
-        $pdo->rollBack();
-
-        return ['ok' => false, 'message' =>
-        'This book cannot be archived yet: ' . implode('; ', $blockers) . '. Resolve these first.'];
-    }
-
-    $stmt = $pdo->prepare("UPDATE books SET status = 'archived' WHERE id = :id AND status = 'active'");
-    $stmt->bindValue(':id', $id, PDO::PARAM_INT);
-    $stmt->execute();
-    $pdo->commit();
-
-    return ['ok' => true, 'message' => 'Book archived.'];
-}
-
-/**
- * Map a database exception to form errors. 1062 = duplicate key (the only
- * UNIQUE index on books besides the primary key is isbn); 1452 = the chosen
- * category no longer exists. Anything else is logged, not shown.
- *
- * @return array<string, string>
- */
-function errors_from_exception(PDOException $ex, int $userId): array
-{
-    $driverCode = isset($ex->errorInfo[1]) ? (int) $ex->errorInfo[1] : 0;
-
-    if ($driverCode === 1062) {
-        return ['isbn' => MSG_ISBN_DUP];
-    }
-    if ($driverCode === 1452) {
-        return ['category_id' => 'The selected category is no longer available.'];
-    }
-
-    error_log('Admin books save error (user ' . $userId . '): ' . $ex->getMessage());
-
-    return ['form' => MSG_SAVE_FAIL];
 }
 
 /* ------------------------------------------------------------------
@@ -556,330 +495,422 @@ function errors_from_exception(PDOException $ex, int $userId): array
  * ------------------------------------------------------------------ */
 
 $csrfToken = auth_csrf_token();
-$isPost    = ($_SERVER['REQUEST_METHOD'] === 'POST');
-$source    = $isPost ? $_POST : $_GET;
 
-// Success message left by a previous request (Post/Redirect/Get); shown once.
-$flashSuccess = null;
-if (isset($_SESSION['flash_success']) && is_string($_SESSION['flash_success'])) {
-    $flashSuccess = $_SESSION['flash_success'];
-}
-unset($_SESSION['flash_success']);
+$search = trim(book_request_string($_GET, 'q'));
 
-$categories    = []; // id => name
-$totalBooks    = 0;
-$filteredCount = 0;
-$totalPages    = 1;
-$rows          = [];
-$loadError     = false;
-
-$search = trim(request_string($source, 'q'));
 if (!mb_check_encoding($search, 'UTF-8')) {
     $search = '';
 }
-$search = mb_substr($search, 0, SEARCH_MAX_CHARS);
 
-$statusFilter = request_string($source, 'status');
-if (!array_key_exists($statusFilter, STATUS_OPTIONS)) {
+$search = mb_substr($search, 0, BOOK_SEARCH_MAX);
+
+$statusFilter = book_request_string($_GET, 'status');
+
+if (!array_key_exists($statusFilter, BOOK_STATUS_LABELS)) {
     $statusFilter = '';
 }
 
-$pageInput = $source['page'] ?? '1';
+$categoryFilter = book_request_string($_GET, 'category');
 
-$requestedPage = is_string($pageInput)
-    ? filter_var($pageInput, FILTER_VALIDATE_INT, [
-        'options' => ['min_range' => 1]
-    ])
+$requestedPage = $_GET['page'] ?? 1;
+
+$validatedPage = (
+    is_string($requestedPage) || is_int($requestedPage)
+)
+    ? filter_var(
+        $requestedPage,
+        FILTER_VALIDATE_INT,
+        ['options' => ['min_range' => 1]]
+    )
     : false;
 
-$page = ($requestedPage === false) ? 1 : $requestedPage;
+$page = $validatedPage === false ? 1 : $validatedPage;
 
-$categoryFilter = '';
+$editId = book_parse_id($_GET['edit'] ?? null);
+
+$filters = [
+    'q' => $search,
+    'status' => $statusFilter,
+    'category' => $categoryFilter,
+];
+
+$csrfValid = false;
+
+/* ------------------------------------------------------------------
+ * Handle POST actions
+ * ------------------------------------------------------------------ */
+
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    $postedToken = $_POST['csrf_token'] ?? null;
+
+    $postedFilters = [
+        'q' => mb_substr(
+            trim(book_request_string($_POST, 'return_q')),
+            0,
+            BOOK_SEARCH_MAX
+        ),
+        'status' => book_request_string($_POST, 'return_status'),
+        'category' => book_request_string($_POST, 'return_category'),
+    ];
+
+    if (!array_key_exists($postedFilters['status'], BOOK_STATUS_LABELS)) {
+        $postedFilters['status'] = '';
+    }
+
+    $postedPage = book_parse_integer($_POST['return_page'] ?? 1);
+    $redirectPage = ($postedPage !== null && $postedPage > 0)
+        ? $postedPage
+        : 1;
+
+    if (
+        !is_string($postedToken)
+        || !hash_equals($csrfToken, $postedToken)
+    ) {
+        book_set_flash('error', 'Your form session is invalid or has expired.');
+    } else {
+        $action = book_request_string($_POST, 'action');
+
+        try {
+            if ($action === 'add' || $action === 'update') {
+                [$data, $errors] = book_validate_form($_POST);
+
+                $postedBookId = null;
+
+                if ($action === 'update') {
+                    $postedBookId = book_parse_id($_POST['book_id'] ?? null);
+
+                    if ($postedBookId === null) {
+                        $errors[] = 'Invalid book record.';
+                    }
+                }
+
+                if ($errors !== []) {
+                    book_set_flash('error', implode(' ', $errors));
+
+                    header(
+                        'Location: ' . book_url(
+                            $postedFilters,
+                            $redirectPage,
+                            $postedBookId
+                        ),
+                        true,
+                        303
+                    );
+                    exit;
+                }
+
+                $result = book_save(
+                    $pdo,
+                    $data,
+                    (int) $admin['id'],
+                    $postedBookId
+                );
+            } elseif ($action === 'archive' || $action === 'restore') {
+                $postedBookId = book_parse_id($_POST['book_id'] ?? null);
+
+                if ($postedBookId === null) {
+                    $result = [
+                        'success' => false,
+                        'message' => 'Invalid book record.'
+                    ];
+                } else {
+                    $result = book_change_status(
+                        $pdo,
+                        $postedBookId,
+                        $action === 'archive' ? 'archived' : 'active'
+                    );
+                }
+            } else {
+                $result = [
+                    'success' => false,
+                    'message' => 'Invalid action.'
+                ];
+            }
+
+            book_set_flash(
+                $result['success'] ? 'success' : 'error',
+                $result['message']
+            );
+        } catch (PDOException $ex) {
+            $driverCode = isset($ex->errorInfo[1])
+                ? (int) $ex->errorInfo[1]
+                : 0;
+
+            if ($driverCode === 1062) {
+                book_set_flash(
+                    'error',
+                    'That ISBN is already assigned to another book.'
+                );
+            } elseif ($driverCode === 1213 || $driverCode === 1205) {
+                book_set_flash(
+                    'error',
+                    'The system is busy processing another transaction. Please try again.'
+                );
+            } else {
+                error_log(
+                    'Admin book management database error (admin '
+                        . $admin['id'] . '): ' . $ex->getMessage()
+                );
+
+                book_set_flash(
+                    'error',
+                    'The book operation could not be completed. Please try again later.'
+                );
+            }
+        } catch (Throwable $ex) {
+            error_log(
+                'Admin book management error (admin '
+                    . $admin['id'] . '): ' . $ex->getMessage()
+            );
+
+            book_set_flash(
+                'error',
+                'The book operation could not be completed. Please try again later.'
+            );
+        }
+    }
+
+    header(
+        'Location: ' . book_url($postedFilters, $redirectPage),
+        true,
+        303
+    );
+    exit;
+}
+
+/* ------------------------------------------------------------------
+ * Flash messages
+ * ------------------------------------------------------------------ */
+
+$flashSuccess = $_SESSION['flash_success'] ?? '';
+$flashError = $_SESSION['flash_error'] ?? '';
+
+unset($_SESSION['flash_success'], $_SESSION['flash_error']);
+
+/* ------------------------------------------------------------------
+ * Load categories and list data
+ * ------------------------------------------------------------------ */
+
+$categories = [];
+$rows = [];
+$bookCounts = [
+    'all' => 0,
+    'active' => 0,
+    'archived' => 0,
+];
+$filteredCount = 0;
+$totalPages = 1;
+$loadError = false;
+$editBook = null;
 
 try {
-    $catStmt = $pdo->prepare('SELECT id, name FROM categories ORDER BY name ASC, id ASC');
-    $catStmt->execute();
-    foreach ($catStmt->fetchAll(PDO::FETCH_ASSOC) as $cat) {
-        $categories[(int) $cat['id']] = (string) $cat['name'];
+    $categoryStmt = $pdo->query(
+        'SELECT id, name FROM categories ORDER BY name ASC, id ASC'
+    );
+
+    $categories = $categoryStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    // Validate category filter against actual category IDs.
+    if ($categoryFilter !== '') {
+        if ($categoryFilter === 'none') {
+            // Special filter for books without a category.
+        } else {
+            $parsedCategory = book_parse_id($categoryFilter);
+
+            $knownCategoryIds = array_map(
+                static fn(array $category): int => (int) $category['id'],
+                $categories
+            );
+
+            if (
+                $parsedCategory === null
+                || !in_array($parsedCategory, $knownCategoryIds, true)
+            ) {
+                $categoryFilter = '';
+                $filters['category'] = '';
+            } else {
+                $categoryFilter = (string) $parsedCategory;
+                $filters['category'] = $categoryFilter;
+            }
+        }
     }
 
-    // Category filter: "none", or the id of a category that actually exists.
-    $rawCategory = request_string($source, 'category');
-    if ($rawCategory === CATEGORY_NONE) {
-        $categoryFilter = CATEGORY_NONE;
-    } elseif (
-        ctype_digit($rawCategory) && strlen($rawCategory) <= 10
-        && array_key_exists((int) $rawCategory, $categories)
-    ) {
-        $categoryFilter = (string) (int) $rawCategory;
+    $countStmt = $pdo->query(
+        "SELECT
+            COUNT(*) AS total,
+            COALESCE(SUM(status = 'active'), 0) AS active_count,
+            COALESCE(SUM(status = 'archived'), 0) AS archived_count
+         FROM books"
+    );
+
+    $countData = $countStmt->fetch(PDO::FETCH_ASSOC);
+
+    $bookCounts = [
+        'all' => (int) $countData['total'],
+        'active' => (int) $countData['active_count'],
+        'archived' => (int) $countData['archived_count'],
+    ];
+
+    $conditions = [];
+    $params = [];
+
+    if ($statusFilter !== '') {
+        $conditions[] = 'b.status = :status';
+        $params[':status'] = $statusFilter;
+    }
+
+    if ($categoryFilter === 'none') {
+        $conditions[] = 'b.category_id IS NULL';
+    } elseif ($categoryFilter !== '') {
+        $conditions[] = 'b.category_id = :category_id';
+        $params[':category_id'] = (int) $categoryFilter;
+    }
+
+    if ($search !== '') {
+        $like = '%' . str_replace(
+            ['!', '%', '_'],
+            ['!!', '!%', '!_'],
+            $search
+        ) . '%';
+
+        $conditions[] = "(
+            b.title LIKE :q_title ESCAPE '!'
+            OR b.author LIKE :q_author ESCAPE '!'
+            OR b.isbn LIKE :q_isbn ESCAPE '!'
+            OR b.publisher LIKE :q_publisher ESCAPE '!'
+        )";
+
+        $params[':q_title'] = $like;
+        $params[':q_author'] = $like;
+        $params[':q_isbn'] = $like;
+        $params[':q_publisher'] = $like;
+    }
+
+    $where = $conditions !== []
+        ? 'WHERE ' . implode(' AND ', $conditions)
+        : '';
+
+    $filteredStmt = $pdo->prepare(
+        "SELECT COUNT(*) FROM books b $where"
+    );
+
+    foreach ($params as $name => $value) {
+        $filteredStmt->bindValue(
+            $name,
+            $value,
+            is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR
+        );
+    }
+
+    $filteredStmt->execute();
+
+    $filteredCount = (int) $filteredStmt->fetchColumn();
+
+    $totalPages = max(
+        1,
+        (int) ceil($filteredCount / BOOKS_PER_PAGE)
+    );
+
+    $page = min($page, $totalPages);
+    $offset = ($page - 1) * BOOKS_PER_PAGE;
+
+    $listStmt = $pdo->prepare(
+        "SELECT
+            b.id,
+            b.isbn,
+            b.title,
+            b.author,
+            b.publisher,
+            b.publication_year,
+            b.category_id,
+            b.description,
+            b.shelf_location,
+            b.total_copies,
+            b.available_copies,
+            b.status,
+            c.name AS category_name
+         FROM books b
+         LEFT JOIN categories c ON c.id = b.category_id
+         $where
+         ORDER BY b.created_at DESC, b.id DESC
+         LIMIT :limit OFFSET :offset"
+    );
+
+    foreach ($params as $name => $value) {
+        $listStmt->bindValue(
+            $name,
+            $value,
+            is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR
+        );
+    }
+
+    $listStmt->bindValue(':limit', BOOKS_PER_PAGE, PDO::PARAM_INT);
+    $listStmt->bindValue(':offset', $offset, PDO::PARAM_INT);
+
+    $listStmt->execute();
+
+    $rows = $listStmt->fetchAll(PDO::FETCH_ASSOC);
+
+    if ($editId !== null) {
+        $editStmt = $pdo->prepare(
+            "SELECT
+                id,
+                isbn,
+                title,
+                author,
+                publisher,
+                publication_year,
+                category_id,
+                description,
+                shelf_location,
+                total_copies,
+                available_copies,
+                status
+             FROM books
+             WHERE id = :id
+             LIMIT 1"
+        );
+
+        $editStmt->execute([':id' => $editId]);
+
+        $editBook = $editStmt->fetch(PDO::FETCH_ASSOC) ?: null;
+
+        if ($editBook === null) {
+            book_set_flash('error', 'The selected book could not be found.');
+
+            header(
+                'Location: ' . book_url($filters, $page),
+                true,
+                303
+            );
+            exit;
+        }
     }
 } catch (Throwable $ex) {
-    error_log('Admin books categories error (user ' . $user['id'] . '): ' . $ex->getMessage());
+    error_log(
+        'Admin books list error (admin '
+            . $admin['id'] . '): ' . $ex->getMessage()
+    );
+
     $loadError = true;
 }
 
-$filters = ['q' => $search, 'category' => $categoryFilter, 'status' => $statusFilter];
+$hasFilters = (
+    $search !== ''
+    || $statusFilter !== ''
+    || $categoryFilter !== ''
+);
 
-/* ------------------------------------------------------------------
- * Add / edit / archive state
- * ------------------------------------------------------------------ */
+$firstShown = $filteredCount > 0
+    ? (($page - 1) * BOOKS_PER_PAGE) + 1
+    : 0;
 
-$emptyForm  = [
-    'title' => '',
-    'author' => '',
-    'isbn' => '',
-    'publisher' => '',
-    'publication_year' => '',
-    'category_id' => '',
-    'description' => '',
-    'shelf_location' => '',
-    'total_copies' => '1',
-];
-$formValues = $emptyForm;
-$formErrors = [];     // field keys plus 'form'
-$formOpen   = false;  // keep the "Add book" panel open (errors)
-$notice     = null;   // page-level error message
-$editId     = null;   // set when the form is in edit mode
-$editBook   = null;   // the stored row being edited (for the inventory note)
+$lastShown = $firstShown > 0
+    ? $firstShown + count($rows) - 1
+    : 0;
 
-if (!$loadError && $isPost) {
-    $action = post_string('action');
+$formAction = $editBook !== null ? 'update' : 'add';
 
-    if (!in_array($action, ['create', 'update', 'archive'], true)) {
-        http_response_code(400);
-        $notice = 'Invalid request.';
-    } else {
-        $postedId = ($action === 'create') ? null : parse_id(post_string('id'));
-
-        if ($action !== 'archive') {
-            // Parsed first so typed values survive an error. The ISBN rule for
-            // unchanged legacy values is applied again below once the stored
-            // book is known.
-            $input      = validate_book_input($_POST, $categories, null);
-            $formValues = $input['values'];
-            $formErrors = $input['errors'];
-            $editId     = ($action === 'update') ? $postedId : null;
-        }
-
-        if (!hash_equals($csrfToken, post_string('csrf_token'))) {
-            http_response_code(403);
-            if ($action === 'archive') {
-                $notice = MSG_CSRF;
-            } else {
-                $formErrors = ['form' => MSG_CSRF];
-                $formOpen   = true;
-            }
-        } elseif ($action !== 'create' && $postedId === null) {
-            $notice     = MSG_NOT_FOUND;
-            $editId     = null;
-            $formErrors = [];
-            $formValues = $emptyForm;
-        } else {
-            try {
-                if ($action === 'create') {
-                    $formOpen = true;
-                    if (!$formErrors) {
-                        $data = $input['data'];
-                        if ($data['isbn'] !== null && isbn_taken($pdo, (string) $data['isbn'], null)) {
-                            $formErrors['isbn'] = MSG_ISBN_DUP;
-                        } else {
-                            insert_book($pdo, $data);
-                            $_SESSION['flash_success'] = 'Book added.';
-                            header('Location: books.php');
-                            exit;
-                        }
-                    }
-                } elseif ($action === 'update') {
-                    $existing = find_book($pdo, (int) $postedId);
-                    if ($existing === null) {
-                        $notice     = MSG_NOT_FOUND;
-                        $editId     = null;
-                        $formErrors = [];
-                        $formValues = $emptyForm;
-                    } else {
-                        $input      = validate_book_input($_POST, $categories, $existing['isbn'] === null ? null : (string) $existing['isbn']);
-                        $formValues = $input['values'];
-                        $formErrors = $input['errors'];
-
-                        if (!$formErrors) {
-                            $result = update_book($pdo, (int) $postedId, $input['data']);
-                            if ($result['ok']) {
-                                $_SESSION['flash_success'] = $result['message'];
-                                header('Location: ' . books_url($filters, $page));
-                                exit;
-                            }
-                            if ($result['notfound']) {
-                                $notice     = MSG_NOT_FOUND;
-                                $editId     = null;
-                                $formErrors = [];
-                                $formValues = $emptyForm;
-                            } else {
-                                $formErrors = $result['errors'];
-                            }
-                        }
-                    }
-                } else { // archive
-                    $result = archive_book($pdo, (int) $postedId);
-                    if ($result['ok']) {
-                        $_SESSION['flash_success'] = $result['message'];
-                        header('Location: ' . books_url($filters, $page));
-                        exit;
-                    }
-                    $notice = $result['message'];
-                }
-            } catch (PDOException $ex) {
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-                $mapped = errors_from_exception($ex, (int) $user['id']);
-                if ($action === 'archive') {
-                    $notice = MSG_SAVE_FAIL;
-                } else {
-                    $formErrors = $mapped;
-                    $formOpen   = ($action === 'create');
-                }
-            } catch (Throwable $ex) {
-                if ($pdo->inTransaction()) {
-                    $pdo->rollBack();
-                }
-                error_log('Admin books write error (user ' . $user['id'] . '): ' . $ex->getMessage());
-                if ($action === 'archive') {
-                    $notice = MSG_SAVE_FAIL;
-                } else {
-                    $formErrors = ['form' => MSG_SAVE_FAIL];
-                    $formOpen   = ($action === 'create');
-                }
-            }
-        }
-    }
-} elseif (!$loadError && isset($_GET['edit'])) {
-    // GET ?edit=ID: open the edit form for an existing book.
-    $requestedId = is_string($_GET['edit']) ? parse_id($_GET['edit']) : null;
-
-    if ($requestedId === null) {
-        $notice = MSG_NOT_FOUND;
-    } else {
-        try {
-            $book = find_book($pdo, $requestedId);
-            if ($book === null) {
-                $notice = MSG_NOT_FOUND;
-            } else {
-                $editId     = (int) $book['id'];
-                $editBook   = $book;
-                $formValues = [
-                    'title'            => (string) $book['title'],
-                    'author'           => (string) $book['author'],
-                    'isbn'             => (string) ($book['isbn'] ?? ''),
-                    'publisher'        => (string) ($book['publisher'] ?? ''),
-                    'publication_year' => (string) ($book['publication_year'] ?? ''),
-                    'category_id'      => (string) ($book['category_id'] ?? ''),
-                    'description'      => (string) ($book['description'] ?? ''),
-                    'shelf_location'   => (string) ($book['shelf_location'] ?? ''),
-                    'total_copies'     => (string) $book['total_copies'],
-                ];
-            }
-        } catch (Throwable $ex) {
-            error_log('Admin books edit load error (user ' . $user['id'] . '): ' . $ex->getMessage());
-            $loadError = true;
-        }
-    }
-}
-
-// Edit mode after a failed update: load the stored row for the inventory note.
-if (!$loadError && $editId !== null && $editBook === null) {
-    try {
-        $editBook = find_book($pdo, $editId);
-        if ($editBook === null) {
-            $editId     = null;
-            $notice     = MSG_NOT_FOUND;
-            $formErrors = [];
-            $formValues = $emptyForm;
-        }
-    } catch (Throwable $ex) {
-        error_log('Admin books edit load error (user ' . $user['id'] . '): ' . $ex->getMessage());
-        $loadError = true;
-    }
-}
-
-/* ------------------------------------------------------------------
- * Load the list (unchanged behaviour: search, filters, pagination)
- * ------------------------------------------------------------------ */
-
-if (!$loadError) {
-    try {
-        // Total number of book records (unfiltered).
-        $totalBooks = (int) $pdo->query('SELECT COUNT(*) FROM books')->fetchColumn();
-
-        // Build the WHERE clause. Only fixed SQL fragments are added here;
-        // every value is bound as a parameter.
-        $conditions = [];
-        $params     = [];
-
-        if ($search !== '') {
-            // Escape LIKE wildcards so "%" and "_" are searched literally.
-            $like = '%' . str_replace(['!', '%', '_'], ['!!', '!%', '!_'], $search) . '%';
-
-            $conditions[] = "(b.title LIKE :q_title ESCAPE '!'
-                              OR b.author LIKE :q_author ESCAPE '!'
-                              OR b.isbn LIKE :q_isbn ESCAPE '!')";
-            $params[':q_title']  = $like;
-            $params[':q_author'] = $like;
-            $params[':q_isbn']   = $like;
-        }
-        if ($categoryFilter === CATEGORY_NONE) {
-            $conditions[] = 'b.category_id IS NULL';
-        } elseif ($categoryFilter !== '') {
-            $conditions[]           = 'b.category_id = :category_id';
-            $params[':category_id'] = (int) $categoryFilter;
-        }
-        if ($statusFilter !== '') {
-            $conditions[]      = 'b.status = :status';
-            $params[':status'] = $statusFilter;
-        }
-
-        $where = $conditions ? 'WHERE ' . implode(' AND ', $conditions) : '';
-
-        // Number of books matching the filters.
-        $countStmt = $pdo->prepare("SELECT COUNT(*) FROM books b $where");
-        foreach ($params as $name => $value) {
-            $countStmt->bindValue($name, $value, is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR);
-        }
-        $countStmt->execute();
-        $filteredCount = (int) $countStmt->fetchColumn();
-
-        $totalPages = max(1, (int) ceil($filteredCount / BOOKS_PER_PAGE));
-        $page       = min($page, $totalPages);
-        $offset     = ($page - 1) * BOOKS_PER_PAGE;
-
-        // One page of results. LEFT JOIN keeps books whose category_id is NULL.
-        $listStmt = $pdo->prepare(
-            "SELECT b.id, b.title, b.isbn, b.author, b.publisher, b.publication_year,
-                    b.shelf_location, b.total_copies, b.available_copies,
-                    b.status, b.created_at, c.name AS category_name
-               FROM books b
-               LEFT JOIN categories c ON c.id = b.category_id
-               $where
-              ORDER BY b.title ASC, b.id ASC
-              LIMIT :limit OFFSET :offset"
-        );
-        foreach ($params as $name => $value) {
-            $listStmt->bindValue($name, $value, is_int($value) ? PDO::PARAM_INT : PDO::PARAM_STR);
-        }
-        $listStmt->bindValue(':limit', BOOKS_PER_PAGE, PDO::PARAM_INT);
-        $listStmt->bindValue(':offset', $offset, PDO::PARAM_INT);
-        $listStmt->execute();
-        $rows = $listStmt->fetchAll(PDO::FETCH_ASSOC);
-    } catch (Throwable $ex) {
-        error_log('Admin books list error (user ' . $user['id'] . '): ' . $ex->getMessage());
-        $loadError = true;
-    }
-}
-
-$hasFilters = ($search !== '' || $categoryFilter !== '' || $statusFilter !== '');
-
-// Range text such as "Showing 11–20 of 34".
-$firstShown = $filteredCount > 0 ? (($page - 1) * BOOKS_PER_PAGE) + 1 : 0;
-$lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
 ?>
 <!DOCTYPE html>
 <html lang="en">
@@ -887,7 +918,9 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+
     <title>Book Management | Library Management System</title>
+
     <style>
         :root {
             --bg: #f3f5f8;
@@ -895,12 +928,13 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
             --text: #1f2933;
             --muted: #5f6b7a;
             --primary: #1d4e89;
-            --header: #14304f;
             --border: #c9d1dc;
-            --error: #b42318;
-            --error-bg: #fdecea;
-            --success: #1a6b3a;
-            --success-bg: #e8f5ec;
+            --success: #18794e;
+            --success-bg: #eaf7ef;
+            --danger: #b42318;
+            --danger-bg: #fdecea;
+            --warning: #875400;
+            --warning-bg: #fff4d6;
         }
 
         * {
@@ -916,12 +950,12 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
         }
 
         header {
-            background: var(--header);
-            color: #fff;
+            background: var(--card);
+            border-bottom: 1px solid var(--border);
         }
 
         .bar {
-            max-width: 1200px;
+            max-width: 1250px;
             margin: 0 auto;
             padding: 12px 16px;
             display: flex;
@@ -935,15 +969,6 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
             font-weight: 700;
         }
 
-        .badge-admin {
-            margin-left: 8px;
-            padding: 2px 8px;
-            font-size: 0.75rem;
-            font-weight: 600;
-            border: 1px solid rgba(255, 255, 255, 0.6);
-            border-radius: 4px;
-        }
-
         .who {
             display: flex;
             align-items: center;
@@ -955,20 +980,20 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
             padding: 8px 14px;
             font: inherit;
             font-weight: 600;
-            color: #fff;
-            background: transparent;
-            border: 1px solid #fff;
+            color: var(--primary);
+            background: #fff;
+            border: 1px solid var(--primary);
             border-radius: 6px;
             cursor: pointer;
         }
 
         .logout:hover {
-            background: #fff;
-            color: var(--header);
+            background: var(--primary);
+            color: #fff;
         }
 
         main {
-            max-width: 1200px;
+            max-width: 1250px;
             margin: 0 auto;
             padding: 24px 16px 40px;
         }
@@ -985,92 +1010,94 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
         }
 
         h2 {
-            margin: 0 0 12px;
-            font-size: 1.1rem;
+            margin: 0 0 14px;
+            font-size: 1.2rem;
         }
 
-        .counts {
+        .sub {
             margin: 0 0 20px;
             color: var(--muted);
         }
 
-        .counts strong {
-            color: var(--text);
-        }
-
-        .alert {
-            margin-bottom: 20px;
-            padding: 10px 12px;
-            border: 1px solid;
+        .notice {
+            padding: 12px 14px;
+            margin: 14px 0;
             border-radius: 6px;
-            font-size: 0.95rem;
         }
 
-        .alert-error {
-            border-color: var(--error);
-            background: var(--error-bg);
-            color: var(--error);
-        }
-
-        .alert-success {
-            border-color: var(--success);
-            background: var(--success-bg);
+        .success {
             color: var(--success);
+            background: var(--success-bg);
+            border: 1px solid var(--success);
         }
 
-        .panel {
-            margin-bottom: 20px;
+        .error {
+            color: var(--danger);
+            background: var(--danger-bg);
+            border: 1px solid var(--danger);
+        }
+
+        .stats {
+            display: grid;
+            grid-template-columns: repeat(3, minmax(0, 1fr));
+            gap: 14px;
+            margin: 18px 0 24px;
+        }
+
+        .stat {
             padding: 16px;
             background: var(--card);
             border: 1px solid var(--border);
             border-radius: 8px;
         }
 
-        details.panel>summary {
-            cursor: pointer;
-            font-weight: 600;
-            font-size: 1.05rem;
+        .stat-label {
+            display: block;
+            color: var(--muted);
+            font-size: 0.85rem;
         }
 
-        details.panel[open]>summary {
-            margin-bottom: 14px;
+        .stat-value {
+            display: block;
+            margin-top: 4px;
+            font-size: 1.5rem;
+            font-weight: 750;
+        }
+
+        .panel {
+            padding: 18px;
+            margin-bottom: 22px;
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
         }
 
         .form-grid {
             display: grid;
-            grid-template-columns: repeat(2, 1fr);
-            gap: 12px 16px;
+            grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 14px;
         }
 
-        .span2 {
+        .field {
+            min-width: 0;
+        }
+
+        .field.full {
             grid-column: 1 / -1;
         }
 
-        .field label {
+        label {
             display: block;
-            margin-bottom: 4px;
-            font-size: 0.85rem;
-            font-weight: 600;
+            margin-bottom: 5px;
+            font-size: 0.88rem;
+            font-weight: 650;
         }
 
-        .hint {
-            margin: 4px 0 0;
-            font-size: 0.85rem;
-            color: var(--muted);
-        }
-
-        .field-error {
-            margin: 4px 0 0;
-            font-size: 0.85rem;
-            color: var(--error);
-        }
-
-        .field input[type="text"],
-        .field input[type="number"],
-        .field select,
-        .field textarea {
+        input,
+        select,
+        textarea {
             width: 100%;
-            padding: 9px 10px;
+            padding: 10px 11px;
             font: inherit;
             color: var(--text);
             background: #fff;
@@ -1078,128 +1105,91 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
             border-radius: 6px;
         }
 
-        .field textarea {
+        textarea {
+            min-height: 90px;
             resize: vertical;
-            min-height: 80px;
         }
 
-        .field input:focus,
-        .field select:focus,
-        .field textarea:focus {
-            outline: 2px solid var(--primary);
+        input:focus,
+        select:focus,
+        textarea:focus {
+            outline: 2px solid #9bbce0;
             outline-offset: 1px;
         }
 
-        [aria-invalid="true"] {
-            border-color: var(--error) !important;
+        .help {
+            display: block;
+            margin-top: 5px;
+            color: var(--muted);
+            font-size: 0.8rem;
         }
 
         .form-actions {
             display: flex;
-            align-items: center;
-            gap: 12px;
-            margin-top: 16px;
             flex-wrap: wrap;
-        }
-
-        .filters {
-            display: grid;
-            grid-template-columns: 2fr 1.4fr 1fr auto;
-            gap: 12px;
-            align-items: end;
-            margin-bottom: 20px;
-            padding: 16px;
-            background: var(--card);
-            border: 1px solid var(--border);
-            border-radius: 8px;
-        }
-
-        .filters label {
-            display: block;
-            margin-bottom: 4px;
-            font-size: 0.85rem;
-            font-weight: 600;
-        }
-
-        .filters input,
-        .filters select {
-            width: 100%;
-            padding: 9px 10px;
-            font: inherit;
-            color: var(--text);
-            background: #fff;
-            border: 1px solid var(--border);
-            border-radius: 6px;
-        }
-
-        .filters input:focus,
-        .filters select:focus {
-            outline: 2px solid var(--primary);
-            outline-offset: 1px;
-        }
-
-        .actions {
-            display: flex;
             align-items: center;
-            gap: 12px;
+            gap: 10px;
+            margin-top: 16px;
         }
 
         .btn {
-            padding: 9px 16px;
+            display: inline-block;
+            padding: 9px 14px;
             font: inherit;
-            font-weight: 600;
+            font-weight: 650;
             color: #fff;
             background: var(--primary);
             border: 0;
             border-radius: 6px;
             cursor: pointer;
+            text-decoration: none;
         }
 
-        .btn:disabled {
-            opacity: 0.6;
-            cursor: not-allowed;
+        .btn:hover {
+            opacity: 0.9;
         }
 
-        .btn-small {
-            padding: 4px 10px;
-            font: inherit;
-            font-size: 0.85rem;
-            font-weight: 600;
-            color: var(--error);
-            background: #fff;
-            border: 1px solid var(--error);
-            border-radius: 6px;
-            cursor: pointer;
+        .btn-secondary {
+            color: var(--text);
+            background: #e8edf3;
         }
 
-        .btn-small:hover {
-            background: var(--error);
-            color: #fff;
+        .btn-danger {
+            background: var(--danger);
         }
 
-        .clear,
-        .link {
-            color: var(--primary);
-            font-size: 0.95rem;
-            white-space: nowrap;
+        .btn-success {
+            background: var(--success);
         }
 
-        .row-actions {
-            display: flex;
-            align-items: center;
-            gap: 10px;
-            flex-wrap: wrap;
-        }
-
-        .row-actions form {
-            margin: 0;
-        }
-
-        .table-wrap {
+        .filters {
+            display: grid;
+            grid-template-columns: 2fr 1fr 1fr auto;
+            gap: 12px;
+            align-items: end;
+            margin-bottom: 14px;
+            padding: 16px;
             background: var(--card);
             border: 1px solid var(--border);
             border-radius: 8px;
+        }
+
+        .filter-actions {
+            display: flex;
+            align-items: center;
+            gap: 10px;
+        }
+
+        .clear {
+            color: var(--primary);
+            white-space: nowrap;
+        }
+
+        .table-wrap {
             overflow-x: auto;
+            background: var(--card);
+            border: 1px solid var(--border);
+            border-radius: 8px;
         }
 
         table {
@@ -1209,16 +1199,16 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
 
         th,
         td {
-            padding: 10px 12px;
+            padding: 12px;
             text-align: left;
-            font-size: 0.9rem;
             vertical-align: top;
+            font-size: 0.9rem;
         }
 
         thead th {
+            color: var(--muted);
             background: #eaeff5;
             font-size: 0.8rem;
-            color: var(--muted);
             white-space: nowrap;
         }
 
@@ -1226,52 +1216,55 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
             border-top: 1px solid var(--border);
         }
 
-        tr.editing td {
-            background: #eef4fb;
+        .book-title {
+            font-weight: 700;
         }
 
-        td.title {
-            min-width: 180px;
-            font-weight: 600;
-            word-break: break-word;
-        }
-
-        td.num {
-            text-align: right;
-        }
-
-        th.num {
-            text-align: right;
+        .detail {
+            display: block;
+            color: var(--muted);
+            font-size: 0.82rem;
+            overflow-wrap: anywhere;
         }
 
         .tag {
             display: inline-block;
-            padding: 1px 8px;
-            font-size: 0.8rem;
-            font-weight: 600;
-            border: 1px solid var(--border);
+            padding: 3px 9px;
             border-radius: 999px;
-            background: #f3f5f8;
+            font-size: 0.78rem;
+            font-weight: 650;
+            white-space: nowrap;
         }
 
-        .tag.active {
-            border-color: #1a6b3a;
-            color: #1a6b3a;
-            background: #e8f5ec;
+        .tag-active {
+            color: var(--success);
+            background: var(--success-bg);
         }
 
-        .tag.archived {
-            border-color: var(--muted);
-            color: var(--muted);
+        .tag-archived {
+            color: var(--warning);
+            background: var(--warning-bg);
         }
 
-        .none {
-            color: var(--muted);
-            font-style: italic;
+        .actions {
+            display: flex;
+            flex-wrap: wrap;
+            align-items: center;
+            gap: 7px;
+            min-width: 150px;
+        }
+
+        .actions .btn {
+            padding: 7px 10px;
+            font-size: 0.82rem;
+        }
+
+        .actions form {
+            margin: 0;
         }
 
         .empty {
-            padding: 32px 16px;
+            padding: 30px 16px;
             text-align: center;
             color: var(--muted);
         }
@@ -1282,6 +1275,11 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
             color: var(--text);
         }
 
+        .range {
+            color: var(--muted);
+            font-size: 0.9rem;
+        }
+
         .pager {
             display: flex;
             flex-wrap: wrap;
@@ -1289,11 +1287,6 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
             justify-content: space-between;
             gap: 12px;
             margin-top: 16px;
-        }
-
-        .pager .range {
-            color: var(--muted);
-            font-size: 0.9rem;
         }
 
         .pages {
@@ -1316,10 +1309,10 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
         }
 
         .pages .current {
+            color: #fff;
             background: var(--primary);
             border-color: var(--primary);
-            color: #fff;
-            font-weight: 600;
+            font-weight: 650;
         }
 
         .pages .disabled {
@@ -1327,70 +1320,31 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
             background: transparent;
         }
 
-        @media (max-width: 800px) {
+        @media (max-width: 850px) {
             .filters {
-                grid-template-columns: 1fr 1fr;
+                grid-template-columns: repeat(2, minmax(0, 1fr));
             }
 
-            .filters .search {
+            .filters .search,
+            .filter-actions {
                 grid-column: 1 / -1;
-            }
-
-            .actions {
-                grid-column: 1 / -1;
-            }
-
-            .form-grid {
-                grid-template-columns: 1fr;
             }
         }
 
-        @media (max-width: 900px) {
-            .table-wrap {
-                overflow: hidden;
+        @media (max-width: 600px) {
+            .stats {
+                grid-template-columns: 1fr;
             }
 
-            thead {
-                position: absolute;
-                left: -9999px;
+            .form-grid,
+            .filters {
+                grid-template-columns: 1fr;
             }
 
-            table,
-            tbody,
-            tr,
-            td {
-                display: block;
-                width: 100%;
-            }
-
-            tbody tr {
-                padding: 10px 14px;
-            }
-
-            tbody tr+tr {
-                border-top: 1px solid var(--border);
-            }
-
-            tbody tr+tr td {
-                border-top: 0;
-            }
-
-            td {
-                padding: 3px 0;
-            }
-
-            td.num {
-                text-align: left;
-            }
-
-            td::before {
-                content: attr(data-label) ": ";
-                font-weight: 600;
-                color: var(--muted);
-            }
-
-            td.cell-actions::before {
-                content: none;
+            .field.full,
+            .filters .search,
+            .filter-actions {
+                grid-column: auto;
             }
         }
     </style>
@@ -1399,11 +1353,16 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
 <body>
     <header>
         <div class="bar">
-            <span class="brand">Library Management System<span class="badge-admin">Administration</span></span>
+            <span class="brand">Library Management System</span>
+
             <div class="who">
-                <span><?= e($user['full_name']) ?> (Administrator)</span>
+                <span><?= book_e($admin['full_name'] ?? 'Administrator') ?> (Admin)</span>
+
                 <form method="post" action="../logout.php">
-                    <input type="hidden" name="csrf_token" value="<?= e($csrfToken) ?>">
+                    <input
+                        type="hidden"
+                        name="csrf_token"
+                        value="<?= book_e($csrfToken) ?>">
                     <button type="submit" class="logout">Log out</button>
                 </form>
             </div>
@@ -1412,301 +1371,525 @@ $lastShown  = $firstShown > 0 ? $firstShown + count($rows) - 1 : 0;
 
     <main>
         <a class="back" href="dashboard.php">&larr; Back to Dashboard</a>
-        <h1>Book Management</h1>
 
-        <?php if ($flashSuccess !== null): ?>
-            <div class="alert alert-success" role="status"><?= e($flashSuccess) ?></div>
+        <h1>Book Management</h1>
+        <p class="sub">
+            Add, update, search, and archive library books.
+        </p>
+
+        <?php if (is_string($flashSuccess) && $flashSuccess !== ''): ?>
+            <div class="notice success" role="status">
+                <?= book_e($flashSuccess) ?>
+            </div>
         <?php endif; ?>
 
-        <?php if ($notice !== null): ?>
-            <div class="alert alert-error" role="alert"><?= e($notice) ?></div>
+        <?php if (is_string($flashError) && $flashError !== ''): ?>
+            <div class="notice error" role="alert">
+                <?= book_e($flashError) ?>
+            </div>
         <?php endif; ?>
 
         <?php if ($loadError): ?>
-            <div class="alert alert-error" role="alert">
-                We could not load the book list right now. Please try again later.
+            <div class="notice error" role="alert">
+                Some book-management data could not be loaded. Please try again later.
             </div>
-        <?php else: ?>
-            <p class="counts">
-                Total books: <strong><?= e((string) $totalBooks) ?></strong>
-                &middot;
-                Matching: <strong><?= e((string) $filteredCount) ?></strong>
-            </p>
+        <?php endif; ?>
 
-            <?php if ($editId === null): ?>
-                <details class="panel" id="book-form" <?= $formOpen ? ' open' : '' ?>>
-                    <summary>Add book</summary>
-                <?php else: ?>
-                    <section class="panel" id="book-form">
-                        <h2>Edit book</h2>
-                    <?php endif; ?>
+        <section class="stats" aria-label="Book statistics">
+            <div class="stat">
+                <span class="stat-label">Total Books</span>
+                <span class="stat-value"><?= book_e($bookCounts['all']) ?></span>
+            </div>
 
-                    <?php if (isset($formErrors['form'])): ?>
-                        <div class="alert alert-error" role="alert"><?= e($formErrors['form']) ?></div>
-                    <?php endif; ?>
+            <div class="stat">
+                <span class="stat-label">Active Books</span>
+                <span class="stat-value"><?= book_e($bookCounts['active']) ?></span>
+            </div>
 
-                    <form method="post" action="books.php" id="book-edit-form" novalidate>
-                        <input type="hidden" name="csrf_token" value="<?= e($csrfToken) ?>">
-                        <input type="hidden" name="action" value="<?= $editId !== null ? 'update' : 'create' ?>">
-                        <?php if ($editId !== null): ?>
-                            <input type="hidden" name="id" value="<?= e((string) $editId) ?>">
-                        <?php endif; ?>
-                        <?= context_fields($filters, $page) ?>
+            <div class="stat">
+                <span class="stat-label">Archived Books</span>
+                <span class="stat-value"><?= book_e($bookCounts['archived']) ?></span>
+            </div>
+        </section>
 
-                        <div class="form-grid">
-                            <div class="field span2">
-                                <label for="title">Title</label>
-                                <input type="text" id="title" name="title" value="<?= e($formValues['title']) ?>"
-                                    maxlength="<?= TITLE_MAX ?>" required
-                                    <?= isset($formErrors['title']) ? 'aria-invalid="true" aria-describedby="title_error"' : '' ?>>
-                                <?php if (isset($formErrors['title'])): ?><p class="field-error" id="title_error"><?= e($formErrors['title']) ?></p><?php endif; ?>
-                            </div>
+        <section class="panel" id="book-form">
+            <h2>
+                <?= $editBook !== null ? 'Edit Book' : 'Add New Book' ?>
+            </h2>
 
-                            <div class="field">
-                                <label for="author">Author</label>
-                                <input type="text" id="author" name="author" value="<?= e($formValues['author']) ?>"
-                                    maxlength="<?= AUTHOR_MAX ?>" required
-                                    <?= isset($formErrors['author']) ? 'aria-invalid="true" aria-describedby="author_error"' : '' ?>>
-                                <?php if (isset($formErrors['author'])): ?><p class="field-error" id="author_error"><?= e($formErrors['author']) ?></p><?php endif; ?>
-                            </div>
-
-                            <div class="field">
-                                <label for="isbn">ISBN (optional)</label>
-                                <input type="text" id="isbn" name="isbn" value="<?= e($formValues['isbn']) ?>"
-                                    maxlength="<?= ISBN_MAX + 6 ?>" autocomplete="off"
-                                    <?= isset($formErrors['isbn']) ? 'aria-invalid="true" aria-describedby="isbn_error"' : '' ?>>
-                                <?php if (isset($formErrors['isbn'])): ?>
-                                    <p class="field-error" id="isbn_error"><?= e($formErrors['isbn']) ?></p>
-                                <?php else: ?>
-                                    <p class="hint">ISBN-10 or ISBN-13. Hyphens are removed when saved.</p>
-                                <?php endif; ?>
-                            </div>
-
-                            <div class="field">
-                                <label for="publisher">Publisher (optional)</label>
-                                <input type="text" id="publisher" name="publisher" value="<?= e($formValues['publisher']) ?>"
-                                    maxlength="<?= PUBLISHER_MAX ?>"
-                                    <?= isset($formErrors['publisher']) ? 'aria-invalid="true" aria-describedby="publisher_error"' : '' ?>>
-                                <?php if (isset($formErrors['publisher'])): ?><p class="field-error" id="publisher_error"><?= e($formErrors['publisher']) ?></p><?php endif; ?>
-                            </div>
-
-                            <div class="field">
-                                <label for="publication_year">Publication year (optional)</label>
-                                <input type="number" id="publication_year" name="publication_year" value="<?= e($formValues['publication_year']) ?>"
-                                    min="<?= YEAR_MIN ?>" max="<?= min(YEAR_MAX_DB, (int) date('Y') + 1) ?>"
-                                    <?= isset($formErrors['publication_year']) ? 'aria-invalid="true" aria-describedby="publication_year_error"' : '' ?>>
-                                <?php if (isset($formErrors['publication_year'])): ?><p class="field-error" id="publication_year_error"><?= e($formErrors['publication_year']) ?></p><?php endif; ?>
-                            </div>
-
-                            <div class="field">
-                                <label for="category_id">Category (optional)</label>
-                                <select id="category_id" name="category_id"
-                                    <?= isset($formErrors['category_id']) ? 'aria-invalid="true" aria-describedby="category_id_error"' : '' ?>>
-                                    <option value="">Uncategorized</option>
-                                    <?php foreach ($categories as $catId => $catName): ?>
-                                        <option value="<?= e((string) $catId) ?>" <?= $formValues['category_id'] === (string) $catId ? ' selected' : '' ?>><?= e($catName) ?></option>
-                                    <?php endforeach; ?>
-                                </select>
-                                <?php if (isset($formErrors['category_id'])): ?><p class="field-error" id="category_id_error"><?= e($formErrors['category_id']) ?></p><?php endif; ?>
-                            </div>
-
-                            <div class="field">
-                                <label for="shelf_location">Shelf location (optional)</label>
-                                <input type="text" id="shelf_location" name="shelf_location" value="<?= e($formValues['shelf_location']) ?>"
-                                    maxlength="<?= SHELF_MAX ?>"
-                                    <?= isset($formErrors['shelf_location']) ? 'aria-invalid="true" aria-describedby="shelf_location_error"' : '' ?>>
-                                <?php if (isset($formErrors['shelf_location'])): ?><p class="field-error" id="shelf_location_error"><?= e($formErrors['shelf_location']) ?></p><?php endif; ?>
-                            </div>
-
-                            <div class="field">
-                                <label for="total_copies">Total copies</label>
-                                <input type="number" id="total_copies" name="total_copies" value="<?= e($formValues['total_copies']) ?>"
-                                    min="0" max="<?= COPIES_MAX ?>" required
-                                    <?= isset($formErrors['total_copies']) ? 'aria-invalid="true" aria-describedby="total_copies_error"' : '' ?>>
-                                <?php if (isset($formErrors['total_copies'])): ?>
-                                    <p class="field-error" id="total_copies_error"><?= e($formErrors['total_copies']) ?></p>
-                                <?php elseif ($editBook !== null): ?>
-                                    <?php $onLoanNow = max(0, (int) $editBook['total_copies'] - (int) $editBook['available_copies']); ?>
-                                    <p class="hint">
-                                        Currently <?= e((string) (int) $editBook['available_copies']) ?> of
-                                        <?= e((string) (int) $editBook['total_copies']) ?> copies are available
-                                        (<?= e((string) $onLoanNow) ?> on loan). Changing the total changes available copies
-                                        by the same amount, and it cannot go below the copies on loan.
-                                    </p>
-                                <?php else: ?>
-                                    <p class="hint">Available copies start equal to the total. New books are active.</p>
-                                <?php endif; ?>
-                            </div>
-
-                            <div class="field span2">
-                                <label for="description">Description (optional)</label>
-                                <textarea id="description" name="description" rows="3"
-                                    maxlength="<?= DESCRIPTION_MAX ?>"
-                                    <?= isset($formErrors['description']) ? 'aria-invalid="true" aria-describedby="description_error"' : '' ?>><?= e($formValues['description']) ?></textarea>
-                                <?php if (isset($formErrors['description'])): ?><p class="field-error" id="description_error"><?= e($formErrors['description']) ?></p><?php endif; ?>
-                            </div>
-                        </div>
-
-                        <div class="form-actions">
-                            <button type="submit" class="btn" id="save-btn"><?= $editId !== null ? 'Save changes' : 'Add book' ?></button>
-                            <?php if ($editId !== null): ?>
-                                <a class="link" href="<?= e(books_url($filters, $page)) ?>">Cancel</a>
-                            <?php endif; ?>
-                        </div>
-                    </form>
-
-                    <?php if ($editId === null): ?>
-                </details>
-            <?php else: ?>
-                </section>
+            <?php if ($editBook !== null): ?>
+                <p class="help">
+                    Editing book #<?= book_e($editBook['id']) ?>.
+                    Total inventory changes preserve unavailable copies.
+                </p>
             <?php endif; ?>
+
+            <form method="post" action="<?= book_e(book_url($filters, $page)) ?>">
+                <input type="hidden" name="csrf_token" value="<?= book_e($csrfToken) ?>">
+                <input type="hidden" name="action" value="<?= book_e($formAction) ?>">
+
+                <?php if ($editBook !== null): ?>
+                    <input
+                        type="hidden"
+                        name="book_id"
+                        value="<?= book_e($editBook['id']) ?>">
+                <?php endif; ?>
+
+                <input type="hidden" name="return_q" value="<?= book_e($search) ?>">
+                <input type="hidden" name="return_status" value="<?= book_e($statusFilter) ?>">
+                <input type="hidden" name="return_category" value="<?= book_e($categoryFilter) ?>">
+                <input type="hidden" name="return_page" value="<?= book_e($page) ?>">
+
+                <div class="form-grid">
+                    <div class="field">
+                        <label for="title">Book Title *</label>
+                        <input
+                            type="text"
+                            id="title"
+                            name="title"
+                            maxlength="<?= BOOK_TITLE_MAX ?>"
+                            required
+                            value="<?= book_e($editBook['title'] ?? '') ?>">
+                    </div>
+
+                    <div class="field">
+                        <label for="author">Author *</label>
+                        <input
+                            type="text"
+                            id="author"
+                            name="author"
+                            maxlength="<?= BOOK_AUTHOR_MAX ?>"
+                            required
+                            value="<?= book_e($editBook['author'] ?? '') ?>">
+                    </div>
+
+                    <div class="field">
+                        <label for="isbn">ISBN</label>
+                        <input
+                            type="text"
+                            id="isbn"
+                            name="isbn"
+                            maxlength="<?= BOOK_ISBN_MAX ?>"
+                            value="<?= book_e($editBook['isbn'] ?? '') ?>"
+                            placeholder="Optional">
+                    </div>
+
+                    <div class="field">
+                        <label for="publisher">Publisher</label>
+                        <input
+                            type="text"
+                            id="publisher"
+                            name="publisher"
+                            maxlength="<?= BOOK_PUBLISHER_MAX ?>"
+                            value="<?= book_e($editBook['publisher'] ?? '') ?>"
+                            placeholder="Optional">
+                    </div>
+
+                    <div class="field">
+                        <label for="publication_year">Publication Year</label>
+                        <input
+                            type="number"
+                            id="publication_year"
+                            name="publication_year"
+                            min="1901"
+                            max="2155"
+                            value="<?= book_e($editBook['publication_year'] ?? '') ?>"
+                            placeholder="Optional">
+                    </div>
+
+                    <div class="field">
+                        <label for="category_id">Category</label>
+                        <select id="category_id" name="category_id">
+                            <option value="">No category</option>
+
+                            <?php foreach ($categories as $category): ?>
+                                <option
+                                    value="<?= book_e($category['id']) ?>"
+                                    <?= (
+                                        $editBook !== null
+                                        && (int) ($editBook['category_id'] ?? 0) === (int) $category['id']
+                                    ) ? 'selected' : '' ?>>
+                                    <?= book_e($category['name']) ?>
+                                </option>
+                            <?php endforeach; ?>
+                        </select>
+                    </div>
+
+                    <div class="field">
+                        <label for="total_copies">Total Copies *</label>
+                        <input
+                            type="number"
+                            id="total_copies"
+                            name="total_copies"
+                            min="1"
+                            max="<?= BOOK_MAX_COPIES ?>"
+                            required
+                            value="<?= book_e($editBook['total_copies'] ?? 1) ?>">
+
+                        <?php if ($editBook !== null): ?>
+                            <span class="help">
+                                Current available:
+                                <?= book_e($editBook['available_copies']) ?>.
+                                Current unavailable:
+                                <?= book_e(
+                                    (int) $editBook['total_copies']
+                                        - (int) $editBook['available_copies']
+                                ) ?>.
+                            </span>
+                        <?php else: ?>
+                            <span class="help">
+                                New books start with all copies available.
+                            </span>
+                        <?php endif; ?>
+                    </div>
+
+                    <div class="field">
+                        <label for="shelf_location">Shelf Location</label>
+                        <input
+                            type="text"
+                            id="shelf_location"
+                            name="shelf_location"
+                            maxlength="<?= BOOK_SHELF_MAX ?>"
+                            value="<?= book_e($editBook['shelf_location'] ?? '') ?>"
+                            placeholder="Optional">
+                    </div>
+
+                    <div class="field full">
+                        <label for="description">Description</label>
+                        <textarea
+                            id="description"
+                            name="description"
+                            maxlength="<?= BOOK_DESCRIPTION_MAX ?>"
+                            placeholder="Optional book description..."><?= book_e($editBook['description'] ?? '') ?></textarea>
+                    </div>
+                </div>
+
+                <div class="form-actions">
+                    <button type="submit" class="btn">
+                        <?= $editBook !== null ? 'Save Changes' : 'Add Book' ?>
+                    </button>
+
+                    <?php if ($editBook !== null): ?>
+                        <a
+                            href="<?= book_e(book_url($filters, $page)) ?>"
+                            class="btn btn-secondary">
+                            Cancel Editing
+                        </a>
+                    <?php endif; ?>
+                </div>
+            </form>
+        </section>
+
+        <section>
+            <h2>Book Inventory</h2>
 
             <form class="filters" method="get" action="books.php">
                 <div class="search">
                     <label for="q">Search</label>
-                    <input type="search" id="q" name="q" value="<?= e($search) ?>"
-                        maxlength="<?= SEARCH_MAX_CHARS ?>"
-                        placeholder="Title, author or ISBN">
+                    <input
+                        type="search"
+                        id="q"
+                        name="q"
+                        maxlength="<?= BOOK_SEARCH_MAX ?>"
+                        value="<?= book_e($search) ?>"
+                        placeholder="Title, author, ISBN, or publisher">
                 </div>
-                <div>
-                    <label for="category">Category</label>
-                    <select id="category" name="category">
-                        <option value="">All</option>
-                        <option value="<?= e(CATEGORY_NONE) ?>" <?= $categoryFilter === CATEGORY_NONE ? ' selected' : '' ?>>Uncategorized</option>
-                        <?php foreach ($categories as $catId => $catName): ?>
-                            <option value="<?= e((string) $catId) ?>" <?= $categoryFilter === (string) $catId ? ' selected' : '' ?>><?= e($catName) ?></option>
-                        <?php endforeach; ?>
-                    </select>
-                </div>
+
                 <div>
                     <label for="status">Status</label>
                     <select id="status" name="status">
-                        <option value="">All</option>
-                        <?php foreach (STATUS_OPTIONS as $value => $label): ?>
-                            <option value="<?= e($value) ?>" <?= $statusFilter === $value ? ' selected' : '' ?>><?= e($label) ?></option>
+                        <option value="">All statuses</option>
+
+                        <?php foreach (BOOK_STATUS_LABELS as $value => $label): ?>
+                            <option
+                                value="<?= book_e($value) ?>"
+                                <?= $statusFilter === $value ? 'selected' : '' ?>>
+                                <?= book_e($label) ?>
+                            </option>
                         <?php endforeach; ?>
                     </select>
                 </div>
-                <div class="actions">
+
+                <div>
+                    <label for="category">Category</label>
+                    <select id="category" name="category">
+                        <option value="">All categories</option>
+                        <option
+                            value="none"
+                            <?= $categoryFilter === 'none' ? 'selected' : '' ?>>
+                            No category
+                        </option>
+
+                        <?php foreach ($categories as $category): ?>
+                            <option
+                                value="<?= book_e($category['id']) ?>"
+                                <?= $categoryFilter === (string) $category['id'] ? 'selected' : '' ?>>
+                                <?= book_e($category['name']) ?>
+                            </option>
+                        <?php endforeach; ?>
+                    </select>
+                </div>
+
+                <div class="filter-actions">
                     <button type="submit" class="btn">Apply</button>
+
                     <?php if ($hasFilters): ?>
-                        <a class="clear" href="books.php">Clear filters</a>
+                        <a href="books.php" class="clear">Clear</a>
                     <?php endif; ?>
                 </div>
             </form>
 
-            <?php if ($filteredCount === 0): ?>
+            <?php if (!$loadError && $filteredCount === 0): ?>
                 <div class="table-wrap">
                     <div class="empty">
                         <?php if ($hasFilters): ?>
                             <strong>No books match your search or filters.</strong>
-                            Try different keywords or <a href="books.php">clear the filters</a>.
+                            Try different keywords or clear your filters.
                         <?php else: ?>
                             <strong>No books have been added yet.</strong>
-                            Use "Add book" above to add the first one.
+                            Use the form above to add your first book.
                         <?php endif; ?>
                     </div>
                 </div>
-            <?php else: ?>
+
+            <?php elseif (!$loadError): ?>
+                <p class="range">
+                    Showing <?= book_e($firstShown) ?>
+                    &ndash;
+                    <?= book_e($lastShown) ?>
+                    of <?= book_e($filteredCount) ?> books
+                </p>
+
                 <div class="table-wrap">
                     <table>
                         <thead>
                             <tr>
-                                <th>Title</th>
-                                <th>ISBN</th>
-                                <th>Author</th>
+                                <th>Book</th>
                                 <th>Category</th>
-                                <th>Publisher</th>
-                                <th>Year</th>
-                                <th>Shelf</th>
-                                <th class="num">Total</th>
-                                <th class="num">Available</th>
+                                <th>Location</th>
+                                <th>Inventory</th>
                                 <th>Status</th>
-                                <th>Date added</th>
                                 <th>Actions</th>
                             </tr>
                         </thead>
+
                         <tbody>
-                            <?php foreach ($rows as $row): ?>
-                                <tr<?= $editId !== null && (int) $row['id'] === $editId ? ' class="editing"' : '' ?>>
-                                    <td data-label="Title" class="title"><?= e((string) $row['title']) ?></td>
-                                    <td data-label="ISBN"><?= cell($row['isbn']) ?></td>
-                                    <td data-label="Author"><?= e((string) $row['author']) ?></td>
-                                    <td data-label="Category"><?php if ($row['category_name'] !== null): ?><?= e((string) $row['category_name']) ?><?php else: ?><span class="none">Uncategorized</span><?php endif; ?></td>
-                                    <td data-label="Publisher"><?= cell($row['publisher']) ?></td>
-                                    <td data-label="Year"><?= cell($row['publication_year']) ?></td>
-                                    <td data-label="Shelf"><?= cell($row['shelf_location']) ?></td>
-                                    <td data-label="Total copies" class="num"><?= e((string) $row['total_copies']) ?></td>
-                                    <td data-label="Available" class="num"><?= e((string) $row['available_copies']) ?></td>
-                                    <td data-label="Status"><span class="tag <?= e((string) $row['status']) ?>"><?= e(ucfirst((string) $row['status'])) ?></span></td>
-                                    <td data-label="Date added"><?= e(format_date($row['created_at'] === null ? null : (string) $row['created_at'])) ?></td>
-                                    <td class="cell-actions">
-                                        <div class="row-actions">
-                                            <a class="link" href="<?= e(books_url($filters, $page, (int) $row['id'])) ?>#book-form">Edit</a>
-                                            <?php if ($row['status'] === 'active'): ?>
-                                                <form method="post" action="books.php" class="archive-form">
-                                                    <input type="hidden" name="csrf_token" value="<?= e($csrfToken) ?>">
-                                                    <input type="hidden" name="action" value="archive">
-                                                    <input type="hidden" name="id" value="<?= e((string) (int) $row['id']) ?>">
-                                                    <?= context_fields($filters, $page) ?>
-                                                    <button type="submit" class="btn-small">Archive</button>
+                            <?php foreach ($rows as $book): ?>
+                                <?php
+                                $status = (string) $book['status'];
+
+                                $total = (int) $book['total_copies'];
+                                $available = (int) $book['available_copies'];
+                                $unavailable = $total - $available;
+
+                                $tagClass = $status === 'active'
+                                    ? 'tag-active'
+                                    : 'tag-archived';
+                                ?>
+
+                                <tr>
+                                    <td>
+                                        <span class="book-title">
+                                            <?= book_e($book['title']) ?>
+                                        </span>
+
+                                        <span class="detail">
+                                            by <?= book_e($book['author']) ?>
+                                        </span>
+
+                                        <?php if ($book['isbn'] !== null && $book['isbn'] !== ''): ?>
+                                            <span class="detail">
+                                                ISBN: <?= book_e($book['isbn']) ?>
+                                            </span>
+                                        <?php endif; ?>
+
+                                        <?php if ($book['publisher'] !== null && $book['publisher'] !== ''): ?>
+                                            <span class="detail">
+                                                <?= book_e($book['publisher']) ?>
+                                            </span>
+                                        <?php endif; ?>
+
+                                        <?php if ($book['publication_year'] !== null): ?>
+                                            <span class="detail">
+                                                Published: <?= book_e($book['publication_year']) ?>
+                                            </span>
+                                        <?php endif; ?>
+                                    </td>
+
+                                    <td>
+                                        <?= $book['category_name'] !== null
+                                            ? book_e($book['category_name'])
+                                            : '—' ?>
+                                    </td>
+
+                                    <td>
+                                        <?= $book['shelf_location'] !== null
+                                            && $book['shelf_location'] !== ''
+                                            ? book_e($book['shelf_location'])
+                                            : '—' ?>
+                                    </td>
+
+                                    <td>
+                                        <strong>
+                                            <?= book_e($available) ?>
+                                            / <?= book_e($total) ?> available
+                                        </strong>
+
+                                        <span class="detail">
+                                            <?= book_e($unavailable) ?> unavailable
+                                        </span>
+                                    </td>
+
+                                    <td>
+                                        <span class="tag <?= book_e($tagClass) ?>">
+                                            <?= book_e(ucfirst($status)) ?>
+                                        </span>
+                                    </td>
+
+                                    <td>
+                                        <div class="actions">
+                                            <a
+                                                class="btn"
+                                                href="<?= book_e(book_url($filters, $page, (int) $book['id'])) ?>#book-form">
+                                                Edit
+                                            </a>
+
+                                            <?php if ($status === 'active'): ?>
+                                                <form
+                                                    method="post"
+                                                    action="<?= book_e(book_url($filters, $page)) ?>"
+                                                    onsubmit="return confirm('Archive this book? It cannot be archived while it has active borrowings, open requests, or active reservations.');">
+                                                    <input
+                                                        type="hidden"
+                                                        name="csrf_token"
+                                                        value="<?= book_e($csrfToken) ?>">
+                                                    <input
+                                                        type="hidden"
+                                                        name="action"
+                                                        value="archive">
+                                                    <input
+                                                        type="hidden"
+                                                        name="book_id"
+                                                        value="<?= book_e($book['id']) ?>">
+                                                    <input
+                                                        type="hidden"
+                                                        name="return_q"
+                                                        value="<?= book_e($search) ?>">
+                                                    <input
+                                                        type="hidden"
+                                                        name="return_status"
+                                                        value="<?= book_e($statusFilter) ?>">
+                                                    <input
+                                                        type="hidden"
+                                                        name="return_category"
+                                                        value="<?= book_e($categoryFilter) ?>">
+                                                    <input
+                                                        type="hidden"
+                                                        name="return_page"
+                                                        value="<?= book_e($page) ?>">
+
+                                                    <button
+                                                        type="submit"
+                                                        class="btn btn-danger">
+                                                        Archive
+                                                    </button>
+                                                </form>
+
+                                            <?php else: ?>
+                                                <form
+                                                    method="post"
+                                                    action="<?= book_e(book_url($filters, $page)) ?>"
+                                                    onsubmit="return confirm('Restore this book to the active catalog?');">
+                                                    <input
+                                                        type="hidden"
+                                                        name="csrf_token"
+                                                        value="<?= book_e($csrfToken) ?>">
+                                                    <input
+                                                        type="hidden"
+                                                        name="action"
+                                                        value="restore">
+                                                    <input
+                                                        type="hidden"
+                                                        name="book_id"
+                                                        value="<?= book_e($book['id']) ?>">
+                                                    <input
+                                                        type="hidden"
+                                                        name="return_q"
+                                                        value="<?= book_e($search) ?>">
+                                                    <input
+                                                        type="hidden"
+                                                        name="return_status"
+                                                        value="<?= book_e($statusFilter) ?>">
+                                                    <input
+                                                        type="hidden"
+                                                        name="return_category"
+                                                        value="<?= book_e($categoryFilter) ?>">
+                                                    <input
+                                                        type="hidden"
+                                                        name="return_page"
+                                                        value="<?= book_e($page) ?>">
+
+                                                    <button
+                                                        type="submit"
+                                                        class="btn btn-success">
+                                                        Restore
+                                                    </button>
                                                 </form>
                                             <?php endif; ?>
                                         </div>
                                     </td>
-                                    </tr>
-                                <?php endforeach; ?>
+                                </tr>
+                            <?php endforeach; ?>
                         </tbody>
                     </table>
                 </div>
 
-                <div class="pager">
-                    <span class="range">Showing <?= e((string) $firstShown) ?>&ndash;<?= e((string) $lastShown) ?> of <?= e((string) $filteredCount) ?></span>
+                <?php if ($totalPages > 1): ?>
+                    <div class="pager">
+                        <span class="range">
+                            Page <?= book_e($page) ?>
+                            of <?= book_e($totalPages) ?>
+                        </span>
 
-                    <?php if ($totalPages > 1): ?>
                         <nav class="pages" aria-label="Pagination">
                             <?php if ($page > 1): ?>
-                                <a href="<?= e(books_url($filters, $page - 1)) ?>" rel="prev">Previous</a>
+                                <a href="<?= book_e(book_url($filters, $page - 1)) ?>">
+                                    Previous
+                                </a>
                             <?php else: ?>
                                 <span class="disabled">Previous</span>
                             <?php endif; ?>
 
-                            <?php for ($p = max(1, $page - 2); $p <= min($totalPages, $page + 2); $p++): ?>
+                            <?php
+                            $startPage = max(1, $page - 2);
+                            $endPage = min($totalPages, $page + 2);
+                            ?>
+
+                            <?php for ($p = $startPage; $p <= $endPage; $p++): ?>
                                 <?php if ($p === $page): ?>
-                                    <span class="current" aria-current="page"><?= e((string) $p) ?></span>
+                                    <span class="current" aria-current="page">
+                                        <?= book_e($p) ?>
+                                    </span>
                                 <?php else: ?>
-                                    <a href="<?= e(books_url($filters, $p)) ?>"><?= e((string) $p) ?></a>
+                                    <a href="<?= book_e(book_url($filters, $p)) ?>">
+                                        <?= book_e($p) ?>
+                                    </a>
                                 <?php endif; ?>
                             <?php endfor; ?>
 
                             <?php if ($page < $totalPages): ?>
-                                <a href="<?= e(books_url($filters, $page + 1)) ?>" rel="next">Next</a>
+                                <a href="<?= book_e(book_url($filters, $page + 1)) ?>">
+                                    Next
+                                </a>
                             <?php else: ?>
                                 <span class="disabled">Next</span>
                             <?php endif; ?>
                         </nav>
-                    <?php endif; ?>
-                </div>
+                    </div>
+                <?php endif; ?>
             <?php endif; ?>
-        <?php endif; ?>
+        </section>
     </main>
-
-    <script>
-        // Convenience only: the server enforces POST, CSRF and the archive rules.
-        var saveForm = document.getElementById('book-edit-form');
-        if (saveForm) {
-            saveForm.addEventListener('submit', function() {
-                document.getElementById('save-btn').disabled = true;
-            });
-        }
-        document.querySelectorAll('form.archive-form').forEach(function(form) {
-            form.addEventListener('submit', function(event) {
-                if (!window.confirm('Archive this book? This page has no option to reactivate it.')) {
-                    event.preventDefault();
-                }
-            });
-        });
-    </script>
 </body>
 
 </html>
