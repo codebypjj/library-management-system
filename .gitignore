@@ -5,7 +5,7 @@
 !.env.example
 
 # Local database credentials
-config/database.local.php
+config/database.production.local.php
 
 # Dependencies
 /vendor/
