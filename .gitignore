@@ -31,6 +31,7 @@ desktop.ini
 
 # Local database exports and backups
 *.sql
+!database/seed.sql
 *.sql.gz
 *.dump
 
