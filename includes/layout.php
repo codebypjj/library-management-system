@@ -104,6 +104,7 @@ if (!function_exists('ui_e')) {
                 'borrow_requests' => ['label' => 'Borrow Requests', 'href' => 'borrow_requests.php', 'icon' => 'inbox'],
                 'borrowings'      => ['label' => 'Borrowings',      'href' => 'borrowings.php',      'icon' => 'clipboard'],
                 'returns'         => ['label' => 'Returns',         'href' => 'returns.php',         'icon' => 'return'],
+                'fines'           => ['label' => 'Fines',           'href' => 'fines.php',           'icon' => 'coins'],
             ];
         }
 
@@ -136,16 +137,31 @@ if (!function_exists('ui_e')) {
     {
         static $tones = [
             // borrow_requests
-            'pending' => 'warning', 'approved' => 'success', 'rejected' => 'danger', 'cancelled' => 'neutral',
+            'pending' => 'warning',
+            'approved' => 'success',
+            'rejected' => 'danger',
+            'cancelled' => 'neutral',
             // borrowings
-            'borrowed' => 'info', 'returned' => 'success', 'lost' => 'danger', 'overdue' => 'danger',
+            'borrowed' => 'info',
+            'returned' => 'success',
+            'lost' => 'danger',
+            'overdue' => 'danger',
             // books / users
-            'active' => 'success', 'archived' => 'neutral', 'inactive' => 'neutral',
-            'available' => 'success', 'unavailable' => 'danger',
+            'active' => 'success',
+            'archived' => 'neutral',
+            'inactive' => 'neutral',
+            'available' => 'success',
+            'unavailable' => 'danger',
             // returns
-            'good' => 'success', 'damaged' => 'warning',
+            'good' => 'success',
+            'damaged' => 'warning',
+            // fines (overdue, damaged and lost reuse the tones above)
+            'unpaid' => 'danger',
+            'paid' => 'success',
+            'waived' => 'neutral',
             // misc
-            'admin' => 'purple', 'student' => 'info',
+            'admin' => 'purple',
+            'student' => 'info',
             'due soon' => 'warning',
         ];
 
