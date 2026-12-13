@@ -1107,6 +1107,11 @@ svg {
     color: var(--success);
 }
 
+.page .status-completed {
+    background: var(--success-bg);
+    color: var(--success);
+}
+
 .page .tag::before,
 .page .status::before {
     content: "";
@@ -1532,5 +1537,69 @@ dialog.modal::backdrop {
         font-size: 11px;
         font-weight: 600;
         text-align: left;
+    }
+}
+
+/* ---------- Student appointments ---------- */
+
+.page .appointment-card {
+    margin-bottom: 20px;
+    overflow: hidden;
+}
+
+.page .appointment-guidelines {
+    padding: 14px 16px;
+    background: #f7f8f6;
+    border-bottom: 1px solid var(--border);
+    font-size: 12px;
+}
+
+.page .appointment-guidelines ul {
+    margin: 8px 0 0;
+    padding-left: 20px;
+}
+
+.page .form-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    padding: 16px;
+}
+
+.page .form-grid label {
+    display: block;
+    margin-bottom: 6px;
+    font-size: 12px;
+    font-weight: 600;
+}
+
+.page .form-grid input[type="time"] {
+    width: 100%;
+    padding: 9px 11px;
+    border: 1px solid var(--border-strong);
+    border-radius: 4px;
+    background: #fff;
+    color: var(--text);
+    font: inherit;
+    font-size: 13px;
+}
+
+.page .form-grid input[type="time"]:focus {
+    outline: 2px solid var(--primary);
+    outline-offset: 0;
+    border-color: var(--primary);
+}
+
+.page .form-grid .full-width {
+    grid-column: 1 / -1;
+}
+
+@media (max-width: 700px) {
+    .page .form-grid {
+        grid-template-columns: 1fr;
+    }
+
+    .page .form-grid .full-width {
+        grid-column: auto;
     }
 }
