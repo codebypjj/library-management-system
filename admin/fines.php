@@ -637,7 +637,13 @@ ui_page_start([
     </div>
 <?php endif; ?>
 
-<h2>Fine Records</h2>
+<div class="section-heading">
+    <h2>Fine Records</h2>
+
+    <a href="issue_fine.php" class="btn btn-primary">
+        Issue Fine
+    </a>
+</div>
 
 <p class="section-note">
     Unpaid fines are listed first. Paid and waived fines are final and
