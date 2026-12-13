@@ -94,9 +94,7 @@ The additional `seed_v1.sql` file provides 10 more demo student accounts:
 - `demo.student12@library.test`
 - `demo.student13@library.test`
 
-All demo accounts use the password `password`.
-
-These credentials are intended for local demonstration and testing only. Do not use them for a public deployment.
+Demo accounts are provided for local testing and demonstration purposes. Refer to the database seed files for the sample account data. These accounts should not be used in a public production deployment.
 
 ## Database Structure
 
