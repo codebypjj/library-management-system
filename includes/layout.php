@@ -114,6 +114,7 @@ if (!function_exists('ui_e')) {
             'requests'   => ['label' => 'My Requests',   'href' => 'requests.php',   'icon' => 'clock'],
             'borrowings' => ['label' => 'My Borrowings', 'href' => 'borrowings.php', 'icon' => 'clipboard'],
             'fines'      => ['label' => 'My Fines',       'href' => 'fines.php',      'icon' => 'coins'],
+            'appointments' => ['label' => 'My Appointments', 'href'  => 'appointments.php', 'icon'  => 'calendar'],
         ];
     }
 
