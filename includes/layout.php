@@ -113,6 +113,7 @@ if (!function_exists('ui_e')) {
             'books'      => ['label' => 'Browse Books',  'href' => 'books.php',      'icon' => 'book'],
             'requests'   => ['label' => 'My Requests',   'href' => 'requests.php',   'icon' => 'clock'],
             'borrowings' => ['label' => 'My Borrowings', 'href' => 'borrowings.php', 'icon' => 'clipboard'],
+            'fines'      => ['label' => 'My Fines',       'href' => 'fines.php',      'icon' => 'coins'],
         ];
     }
 
