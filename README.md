@@ -106,16 +106,16 @@ The database contains the following tables:
 
 ## Project Structure
 
-```text
 library-management-system/
 ├── admin/
 ├── assets/
 ├── config/
 ├── database/
-│   ├── schema.sql
-│   ├── 02_transactions.sql
-│   ├── 03_system.sql
-│   └── seed.sql
+│ ├── schema.sql
+│ ├── 02_transactions.sql
+│ ├── 03_system.sql
+│ ├── seed_v1.sql
+│ └── seed.sql
 ├── includes/
 ├── student/
 ├── index.php
@@ -123,7 +123,6 @@ library-management-system/
 ├── logout.php
 ├── register.php
 └── README.md
-```
 
 ## Author
 
