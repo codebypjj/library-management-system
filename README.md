@@ -1,29 +1,48 @@
 # Library Management System
 
-A web-based Library Management System built with PHP and MySQL. It provides a platform for managing library books, borrowing requests, book issuance, returns, reservations, fines, and appointments.
+A web-based Library Management System built with PHP and MySQL. It provides student and administrator portals for managing the library catalog, borrowing workflows, returns, reservations, fines, and appointment requests.
 
 ## Features
 
-### Student
+### Student Portal
 
 - Register and log in to an account.
 - Browse and search the book catalog.
-- Submit borrowing requests.
-- View borrowing request statuses.
-- View borrowing history.
-- View reservations and appointments (where implemented).
+- Submit borrowing requests and view their statuses.
+- View borrowing history and current borrowing records.
+- View personal fines, including outstanding and paid fines.
+- View reservation records.
+- Request library appointments by selecting a date, time, and purpose.
+- View appointment history, request status, and administrator remarks.
+- Cancel pending appointment requests.
 
-### Administrator
+### Administrator Portal
 
 - View the library dashboard.
 - Manage books and categories.
 - View registered users.
-- Review borrowing requests.
-- Approve or reject borrowing requests.
-- Issue approved books.
-- Process book returns.
-- Manage fines, including manual fine issuance, payment, and waiving.
+- Review, approve, or reject borrowing requests.
+- Issue approved books and process returns.
 - Monitor book availability and borrowing records.
+- Issue fines manually for eligible borrowing records.
+- Mark fines as paid after receiving in-person payment, or waive unpaid fines with a reason.
+- View and manage student appointment requests.
+- Search and filter appointments by student, date, and status.
+- Approve or reject pending appointments and provide remarks.
+- Check for scheduling conflicts before approving an appointment.
+- Mark approved appointments as completed.
+
+### Appointment Scheduling Rules
+
+The current appointment request form uses these demo scheduling rules:
+
+- Monday to Friday.
+- Available time range: 8:00 AM to 5:00 PM.
+- Appointment duration: 30 to 60 minutes.
+- Requests must be submitted at least one day in advance.
+- Pending requests may overlap; the administrator checks for conflicts before approval.
+
+These are application demo rules and should be adjusted if the library has a different official schedule.
 
 ## Technologies Used
 
@@ -62,9 +81,9 @@ A web-based Library Management System built with PHP and MySQL. It provides a pl
    2. `02_transactions.sql`
    3. `03_system.sql`
    4. `seed.sql`
-   5. `seed_v1.sql` (additional demo and testing data)
+   5. `seed_v1.sql` (optional additional demo and testing data)
 
-7. Update the project's database connection settings to match your local MySQL configuration.
+7. Configure the database connection for your local MySQL environment. Keep environment-specific database credentials in the appropriate local configuration file; do not commit production credentials.
 
 8. Open the application at:
 
@@ -94,7 +113,7 @@ The additional `seed_v1.sql` file provides 10 more demo student accounts:
 - `demo.student12@library.test`
 - `demo.student13@library.test`
 
-Demo accounts are provided for local testing and demonstration purposes. Refer to the database seed files for the sample account data. These accounts should not be used in a public production deployment.
+Demo accounts are provided for local testing and demonstration purposes. Do not use demo accounts in a public production deployment.
 
 ## Database Structure
 
